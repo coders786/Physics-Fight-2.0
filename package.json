@@ -1,0 +1,27 @@
+{
+  "name": "physics-fight-v3",
+  "version": "3.0.0",
+  "description": "Physics Fight v3.0 — 2D Deterministic Rigid-Body Physics Arena Brawler",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coders786/Physics-Fight-2.0.git"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@dimforge/rapier2d-compat": "^0.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}
