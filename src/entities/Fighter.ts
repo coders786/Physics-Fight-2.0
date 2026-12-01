@@ -18,7 +18,9 @@ import {
 import {
   getPhysicsTuning,
   isStunlockCapped,
+  PHYSICS_GUARDRAILS,
   resolveConsecutiveHitstun,
+  shouldGrantCrushIFrames,
   stepRealVelocityDamping,
 } from '../systems/PhysicsTuning';
 import {
@@ -180,6 +182,16 @@ export class Fighter {
   public hitstunServedMs = 0;
   /** Consecutive stun ticks, used to detect an inescapable lock. */
   public consecutiveStunTicks = 0;
+  /**
+   * Remaining invulnerability from a wall/hazard pin (pillar 10). A fighter
+   * crushed between two solids, or hit repeatedly by a hazard they cannot leave,
+   * gets brief i-frames so the pin cannot become an unavoidable damage loop.
+   */
+  public invulnerableMs = 0;
+  /** Hazard/blast hits absorbed inside the current pin window. */
+  private hazardHitsInWindow = 0;
+  /** Rolling window that `hazardHitsInWindow` counts inside, ms. */
+  private hazardWindowMs = 0;
   /** Ms since this fighter last performed a `WALL KICK!` (per-wall cooldown). */
   public wallKickTimerMs = Infinity;
   /** True when something overhead is pinning this fighter down. */
@@ -1218,6 +1230,10 @@ export class Fighter {
       this.wallKickTimerMs + dt
     );
 
+    this.invulnerableMs = Math.max(0, this.invulnerableMs - dt);
+    this.hazardWindowMs = Math.max(0, this.hazardWindowMs - dt);
+    if (this.hazardWindowMs <= 0) this.hazardHitsInWindow = 0;
+
     // ── Pillar 10: anti-stunlock accounting ───────────────────────────────────
     // The served-time budget only accrues while the fighter is genuinely locked,
     // and decays twice as fast once they are free, so a fighter who escapes is
@@ -1287,6 +1303,30 @@ export class Fighter {
     this.overheadContact = opts.supportQuery
       ? opts.supportQuery(this.x, this.y - (this.isBoss ? 96 : 52)).hit
       : false;
+
+    // ── Pillar 10: wall-pin detection ─────────────────────────────────────────
+    // Solid contact on BOTH opposing sides at the body's centre means the fighter
+    // is being crushed — squeezed into a gap narrower than they are, or pinned
+    // against a wall by a moving platform. There is no escape input for that, so
+    // it must not be allowed to become a free damage loop.
+    let crushedBetweenSurfaces = false;
+    if (opts.supportQuery) {
+      const halfW = (this.body.bounds.max.x - this.body.bounds.min.x) * 0.5;
+      const leftSolid = opts.supportQuery(this.x - halfW - 3, this.y).hit;
+      const rightSolid = opts.supportQuery(this.x + halfW + 3, this.y).hit;
+      crushedBetweenSurfaces = leftSolid && rightSolid;
+    }
+    if (
+      shouldGrantCrushIFrames({
+        crushedBetweenSurfaces,
+        hazardHitsInWindow: this.hazardHitsInWindow,
+        activeIFramesMs: this.invulnerableMs,
+      })
+    ) {
+      this.invulnerableMs = PHYSICS_GUARDRAILS.crushIFramesMs;
+      this.hazardHitsInWindow = 0;
+      this.juice.comicPopup(this.x, this.y - 46, 'PINNED!', '#74f2ff', 17);
+    }
     this.wallKickEligible = isWallKickEligible({
       normalX: wallContact.normalX,
       normalY: 0,
@@ -2141,6 +2181,16 @@ export class Fighter {
     sourceIconKey?: string;
   }): boolean {
     if (!this.alive || this.dashInvulnMs > 0) return false;
+    // Pillar 10: pin i-frames. Bypasses nothing else — a normal clean hit still
+    // lands the moment the window expires.
+    if (this.invulnerableMs > 0) return false;
+    // Hazards and blasts arrive with `bypassShield`; three of them inside one
+    // window means the fighter is pinned inside something they cannot leave.
+    if (opts.bypassShield) {
+      if (this.hazardWindowMs <= 0) this.hazardHitsInWindow = 0;
+      this.hazardHitsInWindow += 1;
+      this.hazardWindowMs = 900;
+    }
 
     if (this.shieldActive && !opts.bypassShield) {
       // Frame-1 190ms Perfect Parry guards 360°; sustained Directional Aegis guards front ~210° arc!
