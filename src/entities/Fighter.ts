@@ -40,7 +40,9 @@ import {
   PARRY_HITSTOP_MS,
   PARRY_WINDOW_MS,
   resolveParryMelee,
+  resolveShieldBlock,
   shouldAwardGuardReward,
+  SHIELD_ENERGY_PER_IMPULSE,
   type ShieldThreat,
 } from '../systems/GuardPhysics';
 import {
@@ -155,6 +157,12 @@ export class Fighter {
   public clashCooldownMs = 0;
   /** Throttles skid-spark emission while braking across a low-grip surface. */
   private skidSparkCooldownMs = 0;
+  /**
+   * True when Fire/Interact was pressed on the most recent tick. Latched here so
+   * `WeaponSystem` can tell a shield *catch* from a plain *deflect* when parrying
+   * a thrown weapon, without needing the input state plumbed through (pillar 6).
+   */
+  public fireOrInteractLatch = false;
   /** Ms since the shield was raised, driving the 130ms perfect-parry window. */
   public shieldRaisedMs = 0;
   public wallSlideNormalX = 0;
@@ -1243,6 +1251,7 @@ export class Fighter {
       if (this.meleeComboResetMs <= 0) this.meleeComboStep = 0;
     }
     this.lastMoveX = input.moveX;
+    this.fireOrInteractLatch = input.attackPressed || input.throwPressed;
     this.lastMoveY = input.moveY;
 
     this.ghostHoldMs = Math.max(0, this.ghostHoldMs - dt);
@@ -2238,6 +2247,32 @@ export class Fighter {
           8,
           opts.damage * 0.65 * breakerMult * aegisArmor
         );
+
+        // ── Pillar 6: a shield is not an immovable brick wall ──────────────────
+        // The block used to slam the defender to `knockX * 0.24 / knockY * 0.16`,
+        // a fixed push-through that ignored both the shield's facing and the
+        // incoming angle. `resolveShieldBlock` resolves the contact properly: the
+        // defender slides *along* the shield face at 0.45x the tangential impulse
+        // (braced to 0.55x of that when grounded) and only the normal component
+        // is absorbed, so a glancing blow skids sideways instead of stopping dead.
+        const impulseXPxS = stepToPxPerSec(opts.knockX);
+        const impulseYPxS = stepToPxPerSec(opts.knockY);
+        const impulseMag = Math.hypot(impulseXPxS, impulseYPxS);
+        const block = resolveShieldBlock({
+          impulseX: impulseXPxS,
+          impulseY: impulseYPxS,
+          shieldNormalX: this.aimX,
+          shieldNormalY: this.aimY,
+          shieldEnergy: this.shieldHp,
+          // Calibrated so `energySpent` reproduces the authored damage-based
+          // shield loss exactly: the physical slide is added without rebalancing
+          // how long a guard lasts.
+          energyCostPerImpulse:
+            impulseMag > 1e-6
+              ? shieldLoss / impulseMag
+              : SHIELD_ENERGY_PER_IMPULSE,
+          grounded: this.isGrounded(),
+        });
         this.shieldHp = Math.max(0, this.shieldHp - shieldLoss);
         this.shieldRegenDelayMs = 780;
         sound.playShieldBlock();
@@ -2254,11 +2289,20 @@ export class Fighter {
           breakerMult >= 2.0 ? '#ffbe0b' : '#00f5d4',
           20
         );
+        // Tangential slide plus a heavily damped normal push.
         this.scene.matter.body.setVelocity(this.body, {
-          x: opts.knockX * 0.24,
-          y: opts.knockY * 0.16,
+          x: Phaser.Math.Clamp(
+            pxPerSecToStep(block.slideX) + opts.knockX * 0.1,
+            -32,
+            32
+          ),
+          y: Phaser.Math.Clamp(
+            pxPerSecToStep(block.slideY) + opts.knockY * 0.08,
+            -32,
+            32
+          ),
         });
-        if (this.shieldHp <= 0) {
+        if (block.brokeShield || this.shieldHp <= 0) {
           this.triggerGuardBreak();
         }
         return false;

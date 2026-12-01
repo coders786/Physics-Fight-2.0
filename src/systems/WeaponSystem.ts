@@ -42,6 +42,38 @@ export interface DroppedPickup {
  * harpoons — is a heavy or arcing munition that punches straight through the
  * bore, so the drill answers bullets without answering the whole arsenal.
  */
+/**
+ * Coarse ballistic grouping per projectile kind (pillar 4), used to pick the
+ * restitution/energy model for a bounce. Arcing munitions are heavy and lose a
+ * lot of energy per impact; kinetic slugs are fast and skip; beams do not bounce
+ * at all.
+ */
+const BALLISTIC_CLASS: Partial<Record<ProjectileKind, 'arc' | 'kinetic' | 'beam'>> = {
+  pellet: 'kinetic',
+  vulcan_slug: 'kinetic',
+  smart_dart: 'kinetic',
+  razor_card: 'kinetic',
+  laser: 'beam',
+  astral_bolt: 'beam',
+  portal_shot: 'kinetic',
+  ice_bolt: 'kinetic',
+  harpoon: 'kinetic',
+  katana_wave: 'beam',
+  banana_lob: 'arc',
+  rocket: 'arc',
+  fireball: 'arc',
+  mortar_shell: 'arc',
+  cryo_grenade: 'arc',
+  shock_orb: 'arc',
+  solar_meteor: 'arc',
+  jet_piano: 'arc',
+  micro_missile: 'arc',
+  magnet_orb: 'arc',
+  gale_glaive: 'kinetic',
+  shuriken: 'kinetic',
+  buzzsaw: 'kinetic',
+};
+
 const LIGHT_BALLISTIC_KINDS: ReadonlySet<ProjectileKind> = new Set([
   'pellet',
   'vulcan_slug',
@@ -94,6 +126,8 @@ export interface Projectile {
   damage: number;
   knockback: number;
   bouncesLeft: number;
+  /** Authored bounces already consumed, so the ricochet budget is exact. */
+  bouncesUsed?: number;
   ageMs: number;
   maxAgeMs: number;
   portalCooldownMs: number;
@@ -207,9 +241,8 @@ import {
   DRILL_TICK_INTERVAL_MS,
   impactAngleFromPlaneDeg,
   resolveBounce,
-  resolveMeleeClash,
   shouldRicochet,
-  transferKineticImpulse,
+  type RicochetSurface,
 } from './WeaponPhysics';
 import {
   computeYeetImpact,
@@ -219,13 +252,12 @@ import {
   resolveThrowRicochet,
   settleDamping,
   weaponThrowMass,
-  ARMED_KINETIC_PX_S,
 } from './ThrowPhysics';
 import {
-  isPerfectParry,
-  PARRY_WINDOW_MS,
+  deflectThrownWeapon,
+  PARRY_HITSTOP_MS,
   reflectProjectile,
-  shouldAwardGuardReward,
+  resolveYeetParry,
 } from './GuardPhysics';
 import {
   BLAST_SHIELD_REDUCTION,
@@ -4087,6 +4119,65 @@ export class WeaponSystem {
           (!isOwner || ownerAllowed) &&
           dist < (f.isBoss ? 78 : 46)
         ) {
+          // ── Pillar 6: parrying a thrown weapon deflects or catches it ───────
+          // A YEETed weapon previously ignored shields completely — it flew
+          // straight through a raised AEGIS and connected anyway. Inside the
+          // perfect-parry window the defender now either catches it (Fire/Interact
+          // pressed) or deflects it straight back at its owner.
+          const yeetParry = resolveYeetParry({
+            parrying: f.shieldActive && f.shieldStartupMs > 0,
+            fireOrInteractPressed: f.fireOrInteractLatch,
+            threatActive: impact.armed,
+          });
+          if (yeetParry === 'catch' && !isOwner) {
+            // Caught clean: the throw is disarmed and parked as an inert pickup
+            // at the catcher's feet, ready to be picked up and used.
+            pk.thrownHotMs = 0;
+            pk.hasBounced = true;
+            this.scene.matter.body.setVelocity(pk.body, { x: 0, y: 0 });
+            this.scene.matter.body.setAngularVelocity(pk.body, 0);
+            this.scene.matter.body.setPosition(pk.body, {
+              x: f.x + (f.aimX >= 0 ? 26 : -26),
+              y: f.y + 18,
+            });
+            f.addOverdrive(14);
+            f.shieldStartupMs = 0;
+            this.onHitstop?.(PARRY_HITSTOP_MS);
+            this.juice.parryGlareFlash(f.x, f.y, 0xffd32a);
+            this.juice.impactBurst(f.x, f.y, 0xffd32a, 12);
+            this.juice.comicPopup(f.x, f.y - 40, 'CAUGHT!!', '#ffd32a', 26);
+            sound.playUnlock();
+            break;
+          }
+          if (yeetParry === 'deflect' && !isOwner) {
+            const thrown = fighters.find((x) => x.slot === pk.thrownBySlot);
+            const back = deflectThrownWeapon({
+              vx: pk.body.velocity.x,
+              vy: pk.body.velocity.y,
+              ownerX: thrown?.x ?? pk.body.position.x - pk.body.velocity.x * 10,
+              ownerY: thrown?.y ?? pk.body.position.y - pk.body.velocity.y * 10,
+              weaponX: pk.body.position.x,
+              weaponY: pk.body.position.y,
+            });
+            // Ownership flips, so the counter-throw can now hit whoever threw it.
+            pk.thrownBySlot = f.slot;
+            pk.thrownHotMs = 950;
+            pk.hasBounced = true;
+            pk.thrownAtMs = 0;
+            this.scene.matter.body.setVelocity(pk.body, {
+              x: safeClamp(back.vx, -36, 36),
+              y: safeClamp(back.vy, -36, 36),
+            });
+            f.shieldStartupMs = 0;
+            f.addOverdrive(9);
+            this.onHitstop?.(PARRY_HITSTOP_MS);
+            this.juice.parryGlareFlash(f.x, f.y, 0x00f5d4);
+            this.juice.impactBurst(f.x, f.y, 0x00f5d4, 11);
+            this.juice.comicPopup(f.x, f.y - 40, 'DEFLECTED!!', '#00f5d4', 26);
+            sound.playClash();
+            break;
+          }
+
           const attacker =
             fighters.find((x) => x.slot === pk.thrownBySlot) ?? null;
           if (!attacker || attacker.team !== f.team || isOwner) {
@@ -5009,7 +5100,6 @@ export class WeaponSystem {
             } else if (p.kind === 'ice_bolt') {
               arena.applySurfaceZone(preHitX, preHitY + 8, 110, 'ice');
             }
-            p.bouncesLeft--;
             // Reflect cleanly from exact pre-penetration CCD contact point (preHitX, preHitY)!
             const { nx, ny } = this.computeSurfaceNormal(
               preHitX,
@@ -5017,9 +5107,53 @@ export class WeaponSystem {
               p.vx,
               p.vy
             );
-            const dot = p.vx * nx + p.vy * ny;
-            p.vx = safeClamp(p.vx - 2 * dot * nx, -36, 36);
-            p.vy = safeClamp(p.vy - 2 * dot * ny, -36, 36);
+            // ── Pillar 4: energy-losing bounce, and true grazing ricochets ─────
+            // The old reflect was a lossless perfect mirror (`v - 2*dot*n`), so a
+            // round bounced forever at full speed and every incidence angle
+            // behaved identically. Bounces now resolve through the ballistic
+            // restitution for the round's class, and a fast round grazing a hard
+            // surface within 25 degrees of the plane SKIPS: near-frictionless
+            // tangentially, with its energy retained and sparks at the contact.
+            const bouncesUsed = p.bouncesUsed ?? 0;
+            const ballistics = defaultBallistics(
+              BALLISTIC_CLASS[p.kind] ?? 'kinetic'
+            );
+            const speedPxS = stepToPxPerSec(Math.hypot(p.vx, p.vy));
+            // A hazard zone (fire/ice/shock) is not a hard steel surface, so it
+            // never produces a skip.
+            const surfaceKind: RicochetSurface = arena.getSurfaceAt?.(
+              preHitX,
+              preHitY
+            )
+              ? 'hazard'
+              : 'steel';
+            const grazed = shouldRicochet({
+              impactAngleDeg: impactAngleFromPlaneDeg(p.vx, p.vy, nx, ny),
+              surface: surfaceKind,
+              maxBounces: bouncesUsed + p.bouncesLeft,
+              bouncesUsed,
+              speedPxS,
+            });
+            const bounce = resolveBounce({
+              vx: stepToPxPerSec(p.vx),
+              vy: stepToPxPerSec(p.vy),
+              normalX: nx,
+              normalY: ny,
+              // A grazing skip keeps almost all of its energy; a steep impact
+              // loses it per the round's class restitution.
+              restitution: grazed
+                ? Math.max(ballistics.restitution, 0.86)
+                : ballistics.restitution,
+              tangentialFriction: grazed ? 0.99 : 0.92,
+            });
+            p.bouncesLeft--;
+            p.bouncesUsed = bouncesUsed + 1;
+            p.vx = safeClamp(pxPerSecToStep(bounce.vx), -36, 36);
+            p.vy = safeClamp(pxPerSecToStep(bounce.vy), -36, 36);
+            if (grazed) {
+              this.juice.impactBurst(preHitX, preHitY, 0xffd32a, 5);
+              sound.playBonk();
+            }
             if (p.kind === 'buzzsaw') {
               // Hecksaw grinds fast horizontally along floors with hot magenta sparks!
               if (ny < -0.5) {
