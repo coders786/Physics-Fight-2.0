@@ -15,6 +15,7 @@ import {
   traceShapeContourSpan,
 } from './HatGeometryEngine';
 import { generateAllMultiLayerAuraAssets } from './HyperStylizedAuras';
+import { resolveSupersampleFromWindow } from './DisplayScale';
 import {
   EyeExpression,
   EyeStyleId,
@@ -25,11 +26,18 @@ import {
 } from '../types';
 
 /**
- * All 4K UHD textures are supersampled at 3x resolution (3840x2160 = 3.0x 1280x720,
- * 9x native pixel density!) so fighters, skins, cosmetics, weapons, props, and
- * custom UI icons map 1:1 onto 4K UHD / Retina displays and zoomed-in slow-mo KOs!
+ * Device-aware supersampling factor for every procedurally baked texture
+ * (fighters, skins, cosmetics, weapons, props, hazards and custom UI icons).
+ *
+ * Resolved once at module load from `window.devicePixelRatio` and capped at 2x,
+ * with a floor set by the battle camera's deepest push-in so KO slow-motion zooms
+ * stay crisp. See `./DisplayScale` for the full rationale.
+ *
+ * Because every baker multiplies its logical size by `UHD_SS` and every placement
+ * divides back out with `HD_SCALE`, the whole atlas set stays internally
+ * consistent at any resolved factor.
  */
-export const UHD_SS = 2;
+export const UHD_SS = resolveSupersampleFromWindow();
 export const HD_SCALE = 1 / UHD_SS;
 const SS = UHD_SS;
 const INK = '#070914';

@@ -17,6 +17,12 @@ import {
 import { poki } from '../services/poki';
 import { multiKeyboard } from '../services/multiKeyboard';
 import { storage } from '../services/storage';
+import { CONTROL_LEGENDS } from '../systems/InputBindings';
+import {
+  formatNamedStageLabel,
+  formatRivalAutoRotatingLabel,
+  formatRotatingStageLabel,
+} from '../systems/UiText';
 import { ArenaId, MatchConfig } from '../types';
 
 export class MenuScene extends Phaser.Scene {
@@ -37,6 +43,27 @@ export class MenuScene extends Phaser.Scene {
   private raidAllies: 2 | 4 = 2;
   private raidHumans: 1 | 2 | 3 | 4 = 1;
   private selectedArena: ArenaId | 'random' = 'random';
+  /**
+   * Which mode card the quick-loadout bar is currently describing.
+   *
+   * The bar sits above all three mode cards, so the meaning of the `P2` slot
+   * depends on which mode you are about to launch: in `1v1 DUEL` set to
+   * `1P VS RIVAL CHAMPION` the second slot is filled by the rival rotation, while
+   * in `PARTY BRAWL` / `BOSS RAID` (or 2P local duel) it is the local P2 loadout.
+   * Hovering or configuring a card arms it, and the P2 pill reflects that.
+   */
+  private armedMode: 'duel' | 'ffa' | 'boss' = 'duel';
+  /** Live handles for the P2 quick selector so it can be locked and relabelled. */
+  private p2Pill?: {
+    bg: Phaser.GameObjects.Image;
+    lbl: Phaser.GameObjects.Text;
+    bodyIcon: Phaser.GameObjects.Image;
+    faceIcon: Phaser.GameObjects.Image;
+    chevL: Phaser.GameObjects.Image;
+    chevR: Phaser.GameObjects.Image;
+    tooltip: Phaser.GameObjects.Text;
+    dimParts: Phaser.GameObjects.Image[];
+  };
   private bottomHelpText?: Phaser.GameObjects.Text;
   private lastBottomHelpStr = '';
 
@@ -532,6 +559,13 @@ export class MenuScene extends Phaser.Scene {
 
       const cycleFighter = (dir: number) => {
         sound.unlock();
+        // The P2 slot is owned by the rival rotation in `1P VS RIVAL CHAMPION`,
+        // so it cannot be hand-picked there. Give audible + visible feedback
+        // instead of silently doing nothing.
+        if (playerNum === 2 && this.isP2SlotAutoRotating()) {
+          this.flashP2LockTooltip();
+          return;
+        }
         sound.playClick();
         const save = storage.get();
         const unlocked = save.unlockedShapes;
@@ -575,11 +609,42 @@ export class MenuScene extends Phaser.Scene {
       rightHit.on('pointerdown', () => cycleFighter(1));
 
       c.add([g, chevL, chevR, bodyIcon, faceIcon, lbl, leftHit, rightHit]);
+
+      if (playerNum === 2) {
+        // Explanatory tooltip shown while the slot is driven by the rival
+        // rotation, so players understand why `P2: ORBY` becomes `TORUS` in match.
+        const tooltip = this.add
+          .text(0, 30, '1v1 DUEL (1P) PICKS YOUR RIVAL AUTOMATICALLY', {
+            fontFamily: '"Trebuchet MS", sans-serif',
+            fontSize: '10px',
+            fontStyle: 'bold',
+            color: '#ffd32a',
+            stroke: '#070914',
+            strokeThickness: 3,
+            resolution: 2,
+          })
+          .setOrigin(0.5)
+          .setVisible(false);
+        c.add(tooltip);
+
+        this.p2Pill = {
+          bg: g,
+          lbl,
+          bodyIcon,
+          faceIcon,
+          chevL,
+          chevR,
+          tooltip,
+          dimParts: [g, chevL, chevR, bodyIcon, faceIcon],
+        };
+      }
+
       this.uiRoot.add(c);
     };
 
     makePlayerQuickPill(240, 1, 0xff4757);
     makePlayerQuickPill(1040, 2, 0x48dbfb);
+    this.refreshP2PillState();
 
     // 2. Center Stage Selector Pill with Custom Stage Emblem & Chevron Icon (x=640)
     const stageC = this.add.container(640, barY);
@@ -618,10 +683,17 @@ export class MenuScene extends Phaser.Scene {
       highway: 'NEON EXPRESSWAY • ELEVATED HIGHWAY LANES & OVERTAKING GAPS',
     };
 
+    // `random` rotates through the whole lore-arena pool. The count is derived
+    // from `stageOrder` (minus the `random` entry itself) so the label can never
+    // drift away from the real pool size again — it used to be a hard-coded
+    // "(7 STAGES)" literal while 17 arenas shipped.
+    const rotatingPoolSize = stageOrder.length - 1;
     const formatStage = () => {
-      if (this.selectedArena === 'random') return 'STAGE: ROTATING ALL (7 STAGES)';
+      if (this.selectedArena === 'random') {
+        return formatRotatingStageLabel(rotatingPoolSize);
+      }
       const meta = ARENAS.find((a) => a.id === this.selectedArena);
-      return `STAGE: ${meta ? meta.name : this.selectedArena}`;
+      return formatNamedStageLabel(meta ? meta.name : this.selectedArena);
     };
 
     const stageTxt = this.add
@@ -671,10 +743,105 @@ export class MenuScene extends Phaser.Scene {
     this.uiRoot.add(stageC);
   }
 
+  /**
+   * True when the `P2` quick-selector slot is not the player's to pick, because
+   * the armed mode is `1v1 DUEL` running `1P VS RIVAL CHAMPION`. In that mode
+   * `BattleScene` fills slot 2 from `RIVAL_CHAMPIONS`, seeded per match — which is
+   * exactly why the menu's `P2: ORBY` could become `TORUS` on launch.
+   */
+  private isP2SlotAutoRotating(): boolean {
+    return this.armedMode === 'duel' && this.duelHumans === 1;
+  }
+
+  /**
+   * Sync the P2 quick-selector to the armed mode: greyed out, relabelled
+   * `RIVAL: AUTO-ROTATING` and click-inert while the rival rotation owns the
+   * slot; normal `P2: <shape> • <passive>` picker otherwise.
+   */
+  private refreshP2PillState(): void {
+    const pill = this.p2Pill;
+    if (!pill) return;
+    const locked = this.isP2SlotAutoRotating();
+
+    if (locked) {
+      pill.lbl.setText(formatRivalAutoRotatingLabel());
+      pill.lbl.setColor('#9fb0d4');
+      pill.bg.setTint(0x5a6785);
+      for (const part of pill.dimParts) part.setAlpha(0.45);
+      pill.lbl.setAlpha(1);
+      pill.tooltip.setVisible(true);
+    } else {
+      const spec = getShapeSpec(storage.get().p2Loadout.shape);
+      pill.lbl.setText(`P2: ${spec.name} • ${spec.passiveName}`);
+      pill.lbl.setColor('#ffffff');
+      pill.bg.clearTint();
+      for (const part of pill.dimParts) part.setAlpha(1);
+      pill.tooltip.setVisible(false);
+    }
+  }
+
+  /** Briefly pulse the lock tooltip when a locked P2 pill is clicked. */
+  private flashP2LockTooltip(): void {
+    const pill = this.p2Pill;
+    if (!pill) return;
+    pill.tooltip.setVisible(true).setAlpha(1);
+    this.tweens.killTweensOf(pill.tooltip);
+    this.tweens.add({
+      targets: pill.tooltip,
+      alpha: { from: 1, to: 0.35 },
+      scaleX: { from: 1.06, to: 1 },
+      scaleY: { from: 1.06, to: 1 },
+      duration: 420,
+      yoyo: true,
+      onComplete: () => {
+        if (this.isP2SlotAutoRotating()) pill.tooltip.setAlpha(1);
+        else pill.tooltip.setVisible(false);
+      },
+    });
+  }
+
+  /** Card geometry for the three mode cards, used by pointer-based arming. */
+  private static readonly MODE_CARD_RECTS: {
+    mode: 'duel' | 'ffa' | 'boss';
+    cx: number;
+    cy: number;
+    w: number;
+    h: number;
+  }[] = [
+    { mode: 'duel', cx: 240, cy: 412, w: 365, h: 334 },
+    { mode: 'ffa', cx: 640, cy: 412, w: 365, h: 334 },
+    { mode: 'boss', cx: 1040, cy: 412, w: 365, h: 334 },
+  ];
+
+  /**
+   * Arm a mode from raw pointer position rather than from an overlay zone.
+   *
+   * An interactive zone covering a card would sit on top of that card's chips and
+   * play button and could swallow their clicks, so the hover test is done against
+   * the known card rectangles on the scene-level `pointermove` instead. This can
+   * never interfere with existing input handling.
+   */
+  private createModeArmingFromPointer(): void {
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      for (const rect of MenuScene.MODE_CARD_RECTS) {
+        const inside =
+          Math.abs(pointer.x - rect.cx) <= rect.w * 0.5 &&
+          Math.abs(pointer.y - rect.cy) <= rect.h * 0.5;
+        if (!inside) continue;
+        if (this.armedMode === rect.mode) return;
+        this.armedMode = rect.mode;
+        this.refreshP2PillState();
+        return;
+      }
+    });
+  }
+
   private createModeCards(): void {
     this.createDuelCard(240, 412);
     this.createFfaCard(640, 412);
     this.createBossRaidCard(1040, 412);
+    this.createModeArmingFromPointer();
+    this.refreshP2PillState();
   }
 
   private makeCardShell(
@@ -882,6 +1049,10 @@ export class MenuScene extends Phaser.Scene {
             ? 'MODE: 1P VS RIVAL CHAMPION'
             : 'MODE: 2P LOCAL VERSUS'
         );
+        // Configuring the duel card arms it, so the P2 quick selector immediately
+        // reflects whether the slot is the player's pick or the rival rotation's.
+        this.armedMode = 'duel';
+        this.refreshP2PillState();
       },
       176
     );
@@ -939,6 +1110,9 @@ export class MenuScene extends Phaser.Scene {
       optLabel.setText(
         `${this.ffaTotal} FIGHTERS (${this.ffaHumans}P + ${cpus} RIVALS)`
       );
+      // Configuring the brawl card arms it, which frees the P2 quick selector.
+      this.armedMode = 'ffa';
+      this.refreshP2PillState();
     };
 
     this.makeSmallChip(card, -76, 85, '3P / 4P', () => {
@@ -1012,6 +1186,10 @@ export class MenuScene extends Phaser.Scene {
       optLabel.setText(
         `SQUAD: ${this.raidAllies} ALLIES (${this.raidHumans}P + ${aiAllies} AI)`
       );
+      // Co-op raid always fields a local P2 ally slot, so arming this card frees
+      // the P2 quick selector.
+      this.armedMode = 'boss';
+      this.refreshP2PillState();
     };
 
     this.makeSmallChip(card, -76, 85, '2 / 4 ALLIES', () => {
@@ -1211,11 +1389,7 @@ export class MenuScene extends Phaser.Scene {
       })
       .setOrigin(0.5);
     const p1Keys = this.add
-      .text(
-        -204,
-        -32,
-        'MOVE & 8-WAY AIM :   W  A  S  D\nFIRE / MELEE     :   F  or  SPACE\nAEGIS SHIELD     :   G  (or Neutral S)\nDASH / YEET      :   E  Dash  •  Q  Yeet\n360° AIM-LOCK    :   LEFT SHIFT  or  C',
-        {
+      .text(-204, -32, CONTROL_LEGENDS.menuHelp, {
           fontFamily: '"Trebuchet MS", monospace',
           fontSize: '12px',
           fontStyle: 'bold',

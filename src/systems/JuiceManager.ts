@@ -22,6 +22,8 @@ interface ActiveVfxSprite {
 
 const MAX_ACTIVE_VFX = 185;
 const MAX_ACTIVE_POPUPS = 2;
+/** Ceiling on simultaneously expanding shockwave rings (also the free-list cap). */
+const MAX_ACTIVE_RINGS = 12;
 
 export class JuiceManager {
   private scene: Phaser.Scene;
@@ -31,6 +33,9 @@ export class JuiceManager {
   private popups: Phaser.GameObjects.Text[] = [];
   private popupFreePool: Phaser.GameObjects.Text[] = [];
   private lastMinorPopupAtMs = -9999;
+  /** Recycled expanding shockwave rings (see `spawnShockwaveRing`). */
+  private ringFreePool: Phaser.GameObjects.Image[] = [];
+  private activeRings = 0;
   public onGlarePulse?: (amount: number, tint?: number) => void;
 
   constructor(scene: Phaser.Scene) {
@@ -1089,6 +1094,81 @@ export class JuiceManager {
     }
   }
 
+  /**
+   * Pooled expanding shockwave ring.
+   *
+   * Blast perimeters used to allocate a fresh `Image`, run one tween, then
+   * `destroy()` on every single explosion. During a TNT chain, a Solar Supernova
+   * or a piano barrage that is dozens of create/destroy cycles per second inside
+   * the combat loop — exactly the allocation churn that shows up as GC hitches.
+   * Rings are now recycled from a bounded free list, so steady-state combat runs
+   * with zero ring allocation.
+   */
+  spawnShockwaveRing(opts: {
+    x: number;
+    y: number;
+    tint?: number;
+    startScale: number;
+    endScale: number;
+    startAlpha?: number;
+    durationMs?: number;
+    depth?: number;
+    textureKey?: string;
+  }): Phaser.GameObjects.Image | null {
+    if (!Number.isFinite(opts.x) || !Number.isFinite(opts.y)) return null;
+    if (!this.scene.sys.isActive()) return null;
+
+    const key = opts.textureKey ?? 'p_ring';
+    if (!this.scene.textures.exists(key)) return null;
+
+    let ring = this.ringFreePool.pop();
+    while (ring && !ring.active) ring = this.ringFreePool.pop();
+
+    if (!ring) {
+      if (this.activeRings >= MAX_ACTIVE_RINGS) return null;
+      ring = this.scene.add.image(opts.x, opts.y, key);
+    } else {
+      ring.setTexture(key);
+    }
+    this.activeRings++;
+
+    const startAlpha = opts.startAlpha ?? 0.92;
+    const durationMs = Math.max(40, opts.durationMs ?? 260);
+
+    ring
+      .setPosition(opts.x, opts.y)
+      .setTint(opts.tint ?? 0xffffff)
+      .setAlpha(startAlpha)
+      .setScale(opts.startScale)
+      .setRotation(0)
+      .setDepth(opts.depth ?? 32)
+      .setVisible(true)
+      .setBlendMode(Phaser.BlendModes.NORMAL);
+
+    this.scene.tweens.killTweensOf(ring);
+    this.scene.tweens.add({
+      targets: ring,
+      scaleX: opts.endScale,
+      scaleY: opts.endScale,
+      alpha: 0,
+      duration: durationMs,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        this.activeRings = Math.max(0, this.activeRings - 1);
+        if (!ring || !ring.active) return;
+        this.scene.tweens.killTweensOf(ring);
+        ring.setVisible(false).setAlpha(0);
+        if (this.ringFreePool.length < MAX_ACTIVE_RINGS) {
+          this.ringFreePool.push(ring);
+        } else {
+          ring.destroy();
+        }
+      },
+    });
+
+    return ring;
+  }
+
   clearAll(): void {
     for (const p of this.vfx) {
       p.spr.destroy();
@@ -1107,5 +1187,10 @@ export class JuiceManager {
     }
     this.popupFreePool = [];
     this.activePopups = 0;
+    for (const r of this.ringFreePool) {
+      r.destroy();
+    }
+    this.ringFreePool = [];
+    this.activeRings = 0;
   }
 }

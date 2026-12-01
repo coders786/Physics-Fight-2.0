@@ -65,9 +65,19 @@ export interface PhysicsTuningConfig {
 export const DEFAULT_PHYSICS_TUNING: Readonly<PhysicsTuningConfig> = Object.freeze({
   pxPerMeter: 42,
   gravityY: 1.04,
-  knockbackGlobalScale: 0.10,
+  // Recalibrated for the weight-scaled solver's rational mass divisor
+  // (targetMass * 0.65 + 0.35) on the new archetype mass scale.
+  //
+  // Derived numerically, not guessed: for each of the 20 shapes we solve for the
+  // G that makes the new solver reproduce the *pre-recalibration* launch exactly,
+  //   G_shape = 0.10 * (3.6 / oldMass) ^ 0.78 * (0.65 * newMass + 0.35)
+  // which spans 0.0964 (TORUS) .. 0.1160 (VALKYRIE). The two mass curves have
+  // different shapes, so no single G matches all 20; 0.1062 is the minimax
+  // optimum, holding the worst per-shape launch deviation to 9.25% with a +1.58%
+  // mean bias. `tests/physicsCalibration.test.ts` pins that bound.
+  knockbackGlobalScale: 0.1062,
   damageKnockbackScaling: 0.28,
-  referenceMass: 3.6,
+  referenceMass: 1.11,
   massInertiaExponent: 0.78,
   maxFighterSpeedStep: 11.0,
   runSpeedScale: 0.82,
@@ -109,6 +119,14 @@ export function resetPhysicsTuning(): PhysicsTuningConfig {
 /**
  * Computes physically grounded Newtonian knockback delta-V (`dvx`, `dvy` in Matter units/step)
  * from raw impulse inputs, fighter mass, and remaining HP ratio.
+ *
+ * @deprecated Superseded by `CombatFeel.computeWeightScaledKnockback`, which is
+ * now the live solver on the `Fighter.takeHit` path and uses the rational mass
+ * divisor `(targetMass * 0.65 + 0.35)` instead of this power-law
+ * `(referenceMass / targetMass) ^ massInertiaExponent` model. Retained because it
+ * is the calibration reference the current `knockbackGlobalScale` (0.108) was
+ * derived against, and so the two mass curves can still be A/B compared. Do not
+ * add new call sites.
  */
 export function computeGroundedKnockback(
   rawKnockX: number,
@@ -118,7 +136,9 @@ export function computeGroundedKnockback(
   extraMultiplier = 1.0
 ): { vx: number; vy: number } {
   const t = liveTuning;
-  const safeMass = Math.max(1.6, Number.isFinite(targetMass) ? targetMass : t.referenceMass);
+  // Floor is expressed on the recalibrated archetype mass scale (HEAVY 1.45-1.75,
+  // TECH 1.05, SPEED 0.80-0.90, BOUNCE 0.75-0.88), where 1.11 is the roster mean.
+  const safeMass = Math.max(0.5, Number.isFinite(targetMass) ? targetMass : t.referenceMass);
   const massFactor = Math.pow(t.referenceMass / safeMass, t.massInertiaExponent);
   const hurtScale = 1 + (1 - Math.max(0, Math.min(1, hpRatioAfterHit))) * t.damageKnockbackScaling;
   const scale = t.knockbackGlobalScale * massFactor * hurtScale * extraMultiplier;

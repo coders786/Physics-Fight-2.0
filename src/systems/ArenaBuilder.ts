@@ -807,7 +807,9 @@ export class ArenaBuilder {
         isStatic: false,
         friction: 0.9, // high friction carries fighters standing on deck
         restitution: 0.1,
-        density: 0.003,
+        // Densities are scaled by 0.309 to match the recalibrated fighter mass
+        // scale, preserving every prop:fighter mass ratio in the game.
+        density: 0.000927,
         label: 'moving_platform',
         collisionFilter: { category: 2, mask: 1 | 2 | 4, group: 0 }, // fighters, platforms, props
       });
@@ -920,7 +922,7 @@ export class ArenaBuilder {
       const body = this.scene.matter.bodies.rectangle(x, y, 54, 54, {
         friction: 0.42,
         restitution: 0.36,
-        density: 0.0022,
+        density: 0.00068,
         label: 'prop_crate',
       });
       this.scene.matter.world.add(body);
@@ -3581,7 +3583,7 @@ export class ArenaBuilder {
           const rb = this.scene.matter.bodies.rectangle(rx, ry, 34, 28, {
             restitution: 0.35,
             friction: 0.45,
-            density: 0.006,
+            density: 0.001854,
             chamfer: { radius: 5 },
             label: 'falling_rubble',
           });

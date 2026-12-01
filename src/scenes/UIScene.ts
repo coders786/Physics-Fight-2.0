@@ -10,6 +10,7 @@ import {
   HAT_ORIGIN_Y,
   HD_SCALE,
 } from '../gfx/ProceduralTextures';
+import { roundStaticBlit } from '../gfx/DisplayScale';
 import {
   getExactPanelTex,
   uiButton,
@@ -22,6 +23,16 @@ import {
 } from '../gfx/StageLayerDirector';
 import { InputManager } from '../systems/InputManager';
 import { multiKeyboard } from '../services/multiKeyboard';
+import { CONTROL_LEGENDS } from '../systems/InputBindings';
+import {
+  computeOffscreenIndicator,
+  formatRadarDistanceMeters,
+} from '../systems/ViewportMath';
+import {
+  formatLastHitLog,
+  formatRoundIntroSubtitle,
+  toMultiline,
+} from '../systems/UiText';
 import { DamageCauseEvent } from '../types';
 import { BattleScene, MatchSummaryData } from './BattleScene';
 
@@ -43,6 +54,10 @@ interface FighterCardUI {
   titleTxt: Phaser.GameObjects.Text;
   weaponTxt: Phaser.GameObjects.Text;
   lastTitle: string;
+  /** Font size last chosen for `titleTxt` by the auto-fit pass (0 = unset). */
+  lastTitleSize: number;
+  /** Card width budget the `lastTitleSize` decision was made against. */
+  lastTitleBudget: number;
   lastWeapon: string;
   lastWeaponKey: string;
   lastBodyKey: string;
@@ -67,6 +82,10 @@ export class UIScene extends Phaser.Scene {
   private bannerContainer!: Phaser.GameObjects.Container;
   private bannerTitle!: Phaser.GameObjects.Text;
   private bannerSub!: Phaser.GameObjects.Text;
+  /** Round-intro pill background; resized when the lore subtitle wraps to 2 lines. */
+  private bannerBg!: Phaser.GameObjects.Image;
+  /** True once the intro banner has shrunk into the upper non-blocking band. */
+  private bannerDocked = false;
 
   private eventBadge!: Phaser.GameObjects.Container;
   private eventText!: Phaser.GameObjects.Text;
@@ -375,6 +394,8 @@ export class UIScene extends Phaser.Scene {
         titleTxt,
         weaponTxt,
         lastTitle: '',
+        lastTitleSize: 0,
+        lastTitleBudget: 0,
         lastWeapon: '',
         lastWeaponKey: defaultHandKey,
         lastBodyKey: defaultBodyKey,
@@ -553,7 +574,7 @@ export class UIScene extends Phaser.Scene {
       .container(640, 114)
       .setDepth(40)
       .setVisible(false);
-    const bg = uiPanel(this, 0, 0, 456, 54, 0xffbe0b, 'pill');
+    this.bannerBg = uiPanel(this, 0, 0, 456, 54, 0xffbe0b, 'pill');
 
     this.bannerTitle = this.add
       .text(0, -7, '', {
@@ -572,11 +593,13 @@ export class UIScene extends Phaser.Scene {
         fontSize: '10.5px',
         fontStyle: 'bold',
         color: '#70e1f5',
+        align: 'center',
+        lineSpacing: 1.5,
         resolution: 2,
       })
       .setOrigin(0.5);
 
-    this.bannerContainer.add([bg, this.bannerTitle, this.bannerSub]);
+    this.bannerContainer.add([this.bannerBg, this.bannerTitle, this.bannerSub]);
 
     this.eventBadge = this.add
       .container(640, 138)
@@ -1208,7 +1231,20 @@ export class UIScene extends Phaser.Scene {
       this.matchPillRoot.setPosition(vw * 0.5, 34 * uiScale).setScale(uiScale);
     }
     this.bossBarRoot.setPosition(vw * 0.5, 104 * uiScale).setScale(uiScale);
-    this.bannerContainer.setPosition(vw * 0.5, (isBoss ? 156 : 98) * uiScale).setScale(uiScale);
+    // Honour the round-intro banner's docked state: a mid-round resize must not
+    // snap a compacted banner back down over the spawn decks.
+    this.bannerContainer
+      .setPosition(
+        vw * 0.5,
+        (this.bannerDocked
+          ? isBoss
+            ? 74
+            : 52
+          : isBoss
+          ? 156
+          : 98) * uiScale
+      )
+      .setScale(this.bannerDocked ? 0.68 * uiScale : uiScale);
     this.eventBadge.setPosition(vw * 0.5, (isBoss ? 152 : 96) * uiScale).setScale(uiScale);
     if (this.damageLogRoot) {
       this.damageLogRoot.setPosition(18 * uiScale, 86 * uiScale).setScale(uiScale * 0.92);
@@ -1245,18 +1281,13 @@ export class UIScene extends Phaser.Scene {
     this.controlsBarRoot = this.add.container(vw * 0.5, vh - 18).setDepth(21);
     const bg = uiPanel(this, 0, 0, 816, 26, 0x48dbfb, 'pill');
     this.controlsBarText = this.add
-      .text(
-        0,
-        0,
-        'P1: WASD MOVE & AIM   •   FIRE: F / SPACE   •   AEGIS SHIELD: G / S   •   DASH: E   •   AIM-LOCK: SHIFT   •   YEET: Q',
-        {
-          fontFamily: '"Trebuchet MS", "Segoe UI", sans-serif',
-          fontSize: '11px',
-          fontStyle: 'bold',
-          color: '#e2e8f0',
-          resolution: 2,
-        }
-      )
+      .text(0, 0, CONTROL_LEGENDS.p1Single, {
+        fontFamily: '"Trebuchet MS", "Segoe UI", sans-serif',
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: '#e2e8f0',
+        resolution: 2,
+      })
       .setOrigin(0.5);
     this.controlsBarRoot.add([bg, this.controlsBarText]);
   }
@@ -1308,15 +1339,28 @@ export class UIScene extends Phaser.Scene {
 
       const byWho =
         item.attackerName && item.attackerName !== 'STAGE' && item.attackerName !== 'HAZARD'
-          ? ` (${item.attackerName})`
-          : '';
+          ? item.attackerName
+          : null;
       const pTag =
         this.battle.matchConfig.humanCount >= 2
           ? `[P${item.victimSlot === 0 ? '1' : '2'}] `
           : '';
-      const koSuffix = item.isKo ? ' [KO!]' : '';
-      const line = `${pTag}-${item.amount} HP • ${item.sourceLabel}${byWho}${koSuffix}`;
-      slot.text.setText(line.length > 40 ? `${line.slice(0, 39)}…` : line);
+      // The HUD `LAST HIT` log is the one place that keeps FULL weapon
+      // attribution. Rather than slicing it to 40 characters (which is what
+      // pushed truncated names into the world popups' sibling slot), the line is
+      // rendered whole and scaled down to fit the panel's pixel budget.
+      const line = `${pTag}${formatLastHitLog({
+        amount: item.amount,
+        sourceLabel: item.sourceLabel,
+        attackerName: byWho,
+        isKo: item.isKo,
+      })}`
+        .replace(' • KO', ' [KO!]');
+      slot.text.setText(line).setScale(1);
+      const maxRowWidth = 292;
+      if (slot.text.width > maxRowWidth) {
+        slot.text.setScale(Math.max(0.74, maxRowWidth / slot.text.width));
+      }
       slot.text.setColor(
         item.isKo ? '#ff4757' : i === 0 ? '#ffffff' : '#b8c4dc'
       );
@@ -1354,15 +1398,43 @@ export class UIScene extends Phaser.Scene {
     const vh = this.scale.height || 720;
     const uiScale = Phaser.Math.Clamp(Math.min(vw / 1280, vh / 720), 0.85, 1.38);
     const isBoss = this.battle.matchConfig.mode === 'boss_raid';
-    this.bannerContainer.setPosition(vw * 0.5, (isBoss ? 158 : 104) * uiScale);
+
     this.bannerTitle.setText(
       isBoss ? 'BOSS RAID: CRUSH OCTA!' : `ROUND ${info.round} — FIGHT!`
     );
-    const fullSub = `${info.arenaName} • ${info.arenaSub}`;
-    this.bannerSub.setText(fullSub.length > 58 ? `${fullSub.slice(0, 57)}…` : fullSub);
 
-    this.bannerContainer.setVisible(!this.layerStudioModal?.visible && !this.pauseModal?.visible);
+    // Word-wrap the arena lore instead of slicing it at 58 characters. The old
+    // code produced dangling fragments like `Zero-gravity habit...`,
+    // `Permanently sealed...` and `Molten magma bri...`.
+    const subLines = formatRoundIntroSubtitle({
+      arenaName: info.arenaName,
+      arenaSub: info.arenaSub,
+      maxCharsPerLine: 62,
+      maxLines: 2,
+    });
+    const twoLine = subLines.length > 1;
+    this.bannerSub.setText(toMultiline(subLines));
+
+    // Grow the pill and re-anchor the copy so two wrapped lines fit cleanly
+    // inside the badge rather than spilling past its bottom edge.
+    this.bannerBg.setDisplaySize(twoLine ? 512 : 456, twoLine ? 76 : 54);
+    this.bannerTitle.setY(twoLine ? -20 : -7);
+    this.bannerSub.setOrigin(0.5, twoLine ? 0 : 0.5).setY(twoLine ? -4 : 12);
+
+    // Stage 1: full-size intro position (upper third, clear of the centre decks).
+    const introY = (isBoss ? 158 : 104) * uiScale;
+    // Stage 2: compact "docked" band near the very top of the screen, so the
+    // centre platforms are unobstructed for the whole spawn read.
+    const dockedY = (isBoss ? 74 : 52) * uiScale;
+    const dockedScale = 0.68 * uiScale;
+
+    this.bannerDocked = false;
+    this.bannerContainer.setPosition(vw * 0.5, introY);
+    this.bannerContainer.setVisible(
+      !this.layerStudioModal?.visible && !this.pauseModal?.visible
+    );
     this.bannerContainer.setScale(0.45 * uiScale).setAlpha(1);
+
     this.tweens.killTweensOf(this.bannerContainer);
     this.tweens.add({
       targets: this.bannerContainer,
@@ -1371,14 +1443,31 @@ export class UIScene extends Phaser.Scene {
       duration: 210,
       ease: 'Back.easeOut',
       onComplete: () => {
+        // After 0.6s, shrink and lift into the non-blocking upper band.
         this.tweens.add({
           targets: this.bannerContainer,
-          alpha: 0,
-          scaleX: 1.04 * uiScale,
-          scaleY: 1.04 * uiScale,
-          delay: 620,
-          duration: 220,
-          onComplete: () => this.bannerContainer.setVisible(false),
+          y: dockedY,
+          scaleX: dockedScale,
+          scaleY: dockedScale,
+          delay: 600,
+          duration: 260,
+          ease: 'Cubic.easeInOut',
+          onStart: () => {
+            this.bannerDocked = true;
+          },
+          onComplete: () => {
+            this.tweens.add({
+              targets: this.bannerContainer,
+              alpha: 0,
+              delay: 300,
+              duration: 240,
+              ease: 'Quad.easeOut',
+              onComplete: () => {
+                this.bannerContainer.setVisible(false);
+                this.bannerDocked = false;
+              },
+            });
+          },
         });
       },
     });
@@ -1648,12 +1737,12 @@ export class UIScene extends Phaser.Scene {
           this.lastControlsMode = modeKey;
           this.controlsBarText.setText(
             modeKey === '4p'
-              ? '1P–4P MULTI-PAD + MULTI-KB WASD   •   RT/F ATTACK   •   LT/G AEGIS SHIELD   •   RB/E DASH   •   Y/Q YEET'
+              ? CONTROL_LEGENDS.multiplayerPads
               : modeKey === '2p_dualkb'
-              ? 'DUAL-KB WASD ACTIVE!   KB1 (P1): WASD + F ATK + G SHIELD + E DASH   |   KB2 (P2): WASD + F ATK + G SHIELD + E DASH'
+              ? CONTROL_LEGENDS.dualKeyboard
               : modeKey === '2p_split'
-              ? 'P1: WASD + F ATK + G SHIELD + E DASH    |    P2: IJKL or ARROWS + ENTER/H ATK + \'/ / SHIELD + U/, DASH'
-              : 'P1: WASD MOVE & AIM   •   FIRE: F / SPACE   •   AEGIS SHIELD: G / S   •   DASH: E   •   AIM-LOCK: SHIFT   •   YEET: Q'
+              ? CONTROL_LEGENDS.p2SplitKeyboard
+              : CONTROL_LEGENDS.p1Single
           );
         }
       }
@@ -1735,7 +1824,13 @@ export class UIScene extends Phaser.Scene {
         f.loadout.colorHex === 0x22283e
           ? f.loadout.accentColorHex ?? 0x74f2ff
           : f.loadout.colorHex;
-      card.root.setPosition(x, 12 * uiScale).setScale(uiScale);
+      // The HUD cards are static between resizes, so snapping their root to whole
+      // pixels puts every child Text on a pixel boundary instead of letting the
+      // fractional `uiScale` bilinear-filter it. No jitter: these roots never
+      // animate, they only move when the viewport is resized.
+      card.root
+        .setPosition(roundStaticBlit(x), roundStaticBlit(12 * uiScale))
+        .setScale(uiScale);
       const desiredShellKey = `uif_panel_hud_${cardW}x66_${hudTrimHex.toString(16)}`;
       if (card.lastHudShellKey !== desiredShellKey) {
         card.lastHudShellKey = desiredShellKey;
@@ -1865,19 +1960,8 @@ export class UIScene extends Phaser.Scene {
         card.manaFill.setVisible(false);
       }
 
-      const winStr =
-        this.battle.matchConfig.mode === 'boss_raid'
-          ? ''
-          : ` ${f.stats.roundWins}/${this.battle.matchConfig.roundsToWin}`;
-      const shortName =
-        count >= 3 && f.name.length > 8 ? `${f.name.slice(0, 7)}.` : f.name;
-      const nextTitle = `${shortName}${winStr} • ${Math.ceil(f.hp)}HP`;
-      card.titleTxt.setFontSize(count >= 4 ? '10.5px' : '12px');
-      if (nextTitle !== card.lastTitle) {
-        card.lastTitle = nextTitle;
-        card.titleTxt.setText(nextTitle);
-      }
-
+      // Weapon label first: the title auto-fit below needs its measured width to
+      // know how much horizontal room is actually left beside it.
       card.weaponTxt.setX(cardW - 10);
       const pct5 = f.weaponId
         ? Math.round((f.weaponCharge / f.maxWeaponCharge) * 20) * 5
@@ -1888,6 +1972,40 @@ export class UIScene extends Phaser.Scene {
       if (nextWep !== card.lastWeapon) {
         card.lastWeapon = nextWep;
         card.weaponTxt.setText(nextWep);
+      }
+
+      const winStr =
+        this.battle.matchConfig.mode === 'boss_raid'
+          ? ''
+          : ` ${f.stats.roundWins}/${this.battle.matchConfig.roundsToWin}`;
+      // Never abbreviate a fighter's name. In FFA / raid the cards narrow to
+      // 168px and the old rule chopped anything over 8 chars to 7 + ".", so
+      // `SIR ANVIL` rendered as `SIR ANV.` — the same identity truncation the
+      // offscreen radar had. Shrink the type to fit instead of cutting the copy.
+      const nextTitle = `${f.name}${winStr} • ${Math.ceil(f.hp)}HP`;
+      const baseSize = count >= 4 ? 10.5 : 12;
+      // titleTxt starts at x=24; leave an 8px gap before the right-aligned
+      // weapon label, which ends 10px inside the card's right edge.
+      const titleBudget = Math.max(
+        36,
+        cardW - 24 - 8 - card.weaponTxt.width - 10
+      );
+      if (
+        nextTitle !== card.lastTitle ||
+        Math.abs(titleBudget - card.lastTitleBudget) > 0.5 ||
+        card.lastTitleSize === 0
+      ) {
+        card.lastTitle = nextTitle;
+        card.lastTitleBudget = titleBudget;
+        card.titleTxt.setFontSize(baseSize);
+        card.titleTxt.setText(nextTitle);
+        const w = card.titleTxt.width;
+        const fit =
+          w > titleBudget
+            ? Math.max(7.5, baseSize * (titleBudget / w))
+            : baseSize;
+        card.lastTitleSize = fit;
+        card.titleTxt.setFontSize(fit);
       }
     }
 
@@ -1907,37 +2025,53 @@ export class UIScene extends Phaser.Scene {
     let rIdx = 0;
 
     if (p1 && view.width > 0) {
+      const padX = 54;
+      const padTop = 118;
+      const padBot = showTouch ? 235 : 64;
+
       for (const f of this.battle.fighters) {
         if (!f.alive || f.isMinion || f.slot === p1.slot) continue;
         if (rIdx >= this.radarPool.length) break;
 
-        const inView =
-          f.x >= view.x + 25 &&
-          f.x <= view.right - 25 &&
-          f.y >= view.y + 25 &&
-          f.y <= view.bottom - 25;
-        if (inView) continue;
+        // Visibility is decided in world space against the opponent's ACTUAL body
+        // radius (scaled for giant-overdrive / minion sizing), not against a flat
+        // 25px margin around their centre point. That margin made the badge render
+        // on top of opponents who were still plainly visible — and because it was
+        // measured in world units while the badge is placed in screen units, the
+        // two disagreed whenever `cam.zoom != 1`.
+        //
+        // `computeOffscreenIndicator` guarantees: `onScreen === true` ⇒ never draw.
+        const bodyRadius =
+          (f.spec?.radius ?? 32) *
+          (f.isMinion ? 0.78 : 1) *
+          (f.isBoss ? 1.7 : 1) *
+          (f.scaleMultiplier || 1);
+        const solved = computeOffscreenIndicator({
+          targetX: f.x,
+          targetY: f.y,
+          targetRadiusWorld: bodyRadius,
+          view: { x: view.x, y: view.y, width: view.width, height: view.height },
+          zoom: cam.zoom,
+          screenWidth: vw,
+          screenHeight: vh,
+          safeRect: {
+            padLeft: padX,
+            padRight: padX,
+            padTop,
+            padBottom: padBot,
+          },
+          // Small world slack so the badge does not flicker on/off while an
+          // opponent straddles the viewport boundary.
+          edgeSlackWorld: 8,
+        });
+        if (solved.onScreen) continue;
 
         const indicator = this.radarPool[rIdx++];
         indicator.root.setVisible(true);
 
-        const cx = view.centerX;
-        const cy = view.centerY;
-        const ang = Math.atan2(f.y - cy, f.x - cx);
-        const padX = 54;
-        const padTop = 118;
-        const padBot = showTouch ? 235 : 64;
-
-        const sx = Phaser.Math.Clamp(
-          vw * 0.5 + (f.x - cx) * cam.zoom,
-          padX,
-          vw - padX
-        );
-        let sy = Phaser.Math.Clamp(
-          vh * 0.5 + (f.y - cy) * cam.zoom,
-          padTop,
-          vh - padBot
-        );
+        const ang = solved.angleRad;
+        const sx = solved.screenX;
+        let sy = solved.screenY;
 
         // De-overlap radar badges on the same screen edge so text never collides!
         for (let prev = 0; prev < rIdx - 1; prev++) {
@@ -1950,9 +2084,9 @@ export class UIScene extends Phaser.Scene {
         indicator.root.setPosition(sx, sy);
         indicator.arrow.setRotation(ang).setTint(f.loadout.colorHex);
 
-        const distMeters = Math.max(
-          1,
-          Math.round(Math.hypot(f.x - p1.x, f.y - p1.y) / 60)
+        const distMeters = formatRadarDistanceMeters(
+          Math.hypot(f.x - p1.x, f.y - p1.y),
+          60
         );
         const bnd = this.battle.arena?.bounds;
         const hazY = this.battle.arena?.hazardY ?? (bnd ? bnd.maxY : 920);

@@ -12,6 +12,7 @@ import { poki } from '../services/poki';
 import { storage } from '../services/storage';
 import { AIController } from '../systems/AIController';
 import { ArenaBuilder, BuiltArena } from '../systems/ArenaBuilder';
+import { FixedTimestepAccumulator } from '../systems/FixedTimestep';
 import { InputManager } from '../systems/InputManager';
 import { JuiceManager } from '../systems/JuiceManager';
 import { getPhysicsTuning } from '../systems/PhysicsTuning';
@@ -26,6 +27,40 @@ import {
   PlayerInputState,
   RivalChampionSpec,
 } from '../types';
+import {
+  bumperClashChipDamage,
+  hitstopShakeOffset,
+  momentumDuelWinner,
+  resolveSurfaceSlam,
+  shouldTriggerBumperClash,
+  BUMPER_CLASH_RESTITUTION,
+  HITSTOP_MAX_MS,
+  HITSTOP_MIN_MS,
+} from '../systems/CombatFeel';
+import {
+  computeCcdSubsteps,
+  resolveDegenerateNormal,
+  resolvePositionDampen,
+  SLOP_PX,
+  solvePositionalSeparation,
+  stepToPxPerSec,
+} from '../systems/RigidBodyCore';
+
+/**
+ * Order-independent key for a fighter pair, so a per-pair cooldown is shared by
+ * both directions of the same matchup.
+ */
+function bumperPairKey(slotA: number, slotB: number): string {
+  return slotA < slotB ? `${slotA}:${slotB}` : `${slotB}:${slotA}`;
+}
+
+/**
+ * Matter solver iteration counts. `positionIterations` also determines Matter's
+ * internal `positionDamping = clamp(20 / positionIterations, 0, 1)`, so the two
+ * must be kept in step with `resolvePositionDampen` below.
+ */
+const POSITION_ITERATIONS = 5;
+const VELOCITY_ITERATIONS = 4;
 
 export interface MatchSummaryData {
   winnerTitle: string;
@@ -61,7 +96,91 @@ export class BattleScene extends Phaser.Scene {
   private eventRemainingMs = 0;
   private pianoRainTickMs = 0;
   private hitstopMs = 0;
-  private physicsAccMs = 0;
+  /**
+   * Per-pair BUMPER RING clash timestamps (`this.time.now`), keyed by
+   * `bumperPairKey`. Deliberately separate from `wallSlamCooldownMs`, which is a
+   * single field shared by wall slams, spring pads, pendulums and props and so
+   * let unrelated events suppress each other.
+   */
+  private bumperPairLastClashAt = new Map<string, number>();
+  /** Fighters currently frozen by hitstop (partial freeze: attacker + victim). */
+  private hitstopFrozen = new Set<Fighter>();
+  /** Total duration of the active hitstop, for the shake envelope. */
+  private hitstopTotalMs = 0;
+  /**
+   * Transform snapshot per frozen combatant, captured at freeze start and
+   * restored after every physics substep so the pair holds perfectly still while
+   * the rest of the world keeps simulating.
+   */
+  private hitstopState = new Map<
+    Fighter,
+    { x: number; y: number; angle: number; vx: number; vy: number; omega: number }
+  >();
+
+  /**
+   * Clear all per-impact transient state. Called on init, on every round start,
+   * and when a K.O. begins (the slow-mo keeps simulating, so nothing may stay
+   * frozen or carry a stale cooldown into the next round).
+   */
+  private resetImpactState(): void {
+    this.hitstopMs = 0;
+    this.hitstopTotalMs = 0;
+    this.hitstopFrozen.clear();
+    this.hitstopState.clear();
+    this.bumperPairLastClashAt.clear();
+  }
+
+  /**
+   * Begin (or extend) a hitstop freeze on exactly two combatants.
+   *
+   * Partial freeze by design: the camera, hazards, projectiles, pendulums and
+   * every other fighter keep simulating, so the world never stalls — only the
+   * attacker and the victim hold still for the impact beat. Their pre-freeze
+   * velocity is preserved in the snapshot so they resume exactly where the hit
+   * left off rather than being re-launched on release.
+   */
+  private beginHitstop(
+    victim: Fighter,
+    attacker: Fighter | null,
+    durationMs: number
+  ): void {
+    if (this.roundEnding || this.matchEnded || this.isPaused) return;
+    const ms = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+    if (ms <= 0) return;
+
+    const freeze = (f: Fighter | null): void => {
+      if (!f || !f.alive || f.isMinion) return;
+      if (!this.hitstopFrozen.has(f)) {
+        this.hitstopState.set(f, {
+          x: f.body.position.x,
+          y: f.body.position.y,
+          angle: f.body.angle,
+          vx: f.body.velocity.x,
+          vy: f.body.velocity.y,
+          omega: f.body.angularVelocity,
+        });
+        this.hitstopFrozen.add(f);
+      }
+    };
+    freeze(victim);
+    freeze(attacker);
+    if (this.hitstopFrozen.size === 0) return;
+
+    // Extending an in-flight freeze restarts the shake envelope from full
+    // amplitude, which reads as a fresh impact rather than a stutter.
+    this.hitstopMs = Math.max(this.hitstopMs, ms);
+    this.hitstopTotalMs = this.hitstopMs;
+  }
+  /**
+   * Strict fixed-timestep physics clock: 90Hz simulation steps, incoming frame
+   * delta clamped to 0.05s, at most 3 catch-up substeps per render frame, and a
+   * sub-frame interpolation alpha for rendering. Lives in a pure, unit-tested
+   * module (`systems/FixedTimestep`) instead of inline millisecond arithmetic so
+   * jump height, knockback distance and collision accuracy stay identical on
+   * 60Hz, 90Hz, 120Hz, 144Hz and ProMotion/VRR displays — and so a long hitch can
+   * never spiral into an unbounded catch-up loop.
+   */
+  private readonly physicsClock = new FixedTimestepAccumulator();
   private bufferedPresses = new Map<
     number,
     {
@@ -89,8 +208,17 @@ export class BattleScene extends Phaser.Scene {
         matter: {
           gravity: { x: 0, y: getPhysicsTuning().gravityY },
           enableSleeping: false,
-          positionIterations: 5,
-          velocityIterations: 4,
+          positionIterations: POSITION_ITERATIONS,
+          velocityIterations: VELOCITY_ITERATIONS,
+          // Baumgarte positional stabilisation. Matter computes
+          //   positionDamping = clamp(20 / positionIterations, 0, 1)
+          // and scales the positional impulse by
+          //   Resolver._positionDampen * positionDamping.
+          // At 5 iterations the clamp saturates at 1, so `_positionDampen` IS the
+          // effective bias: Phaser assigns it from this config value, taking it
+          // from the shipped 0.9 down to the requested 0.3 band. That trades a
+          // little penetration recovery speed for far less resting jitter.
+          positionDampen: resolvePositionDampen(POSITION_ITERATIONS),
           autoUpdate: false,
         },
       },
@@ -108,7 +236,7 @@ export class BattleScene extends Phaser.Scene {
     this.isPaused = false;
     this.roundEnding = false;
     this.matchEnded = false;
-    this.hitstopMs = 0;
+    this.resetImpactState();
     this.persistentStats.clear();
 
     this.arenaOrder = Phaser.Utils.Array.Shuffle(ARENAS.map((a) => a.id));
@@ -142,10 +270,17 @@ export class BattleScene extends Phaser.Scene {
       this.cleanupCurrentRound();
     });
 
+    // WeaponSystem fires this for heavy impacts (explosions, supernovas, big
+    // melee connects). The damage itself already routed through
+    // `Fighter.takeHit`, so the combatant pair is frozen by the time this lands;
+    // here we extend the beat toward the designer-authored duration, re-clamped
+    // into the 25–95ms band so a stray large value can never stall the fight.
     this.weapons.onHitstop = (ms: number) => {
-      if (!this.roundEnding && !this.isPaused) {
-        this.hitstopMs = Math.max(this.hitstopMs, ms);
-      }
+      if (this.roundEnding || this.isPaused) return;
+      if (this.hitstopFrozen.size === 0) return;
+      const clamped = Math.min(HITSTOP_MAX_MS, Math.max(HITSTOP_MIN_MS, ms));
+      this.hitstopMs = Math.max(this.hitstopMs, clamped);
+      this.hitstopTotalMs = Math.max(this.hitstopTotalMs, clamped);
     };
 
     if (this.scene.isSleeping('UIScene')) {
@@ -166,6 +301,56 @@ export class BattleScene extends Phaser.Scene {
     this.startRound();
   }
 
+  /**
+   * Effective collision radius of a fighter, matching the scale factors used
+   * elsewhere for minions and bosses.
+   */
+  private fighterRadius(f: Fighter): number {
+    const base = Number.isFinite(f.spec.radius) && f.spec.radius > 0 ? f.spec.radius : 32;
+    return base * (f.isMinion ? 0.78 : 1) * (f.isBoss ? 1.7 : 1);
+  }
+
+  /**
+   * Hard minimum positional separation between two fighters, split by inverse
+   * mass so a heavy body shoves a light one further (heavy Blocky pushes light
+   * Torus, not the reverse).
+   *
+   * `normalX/normalY` must point from `a` toward `b`. Penetration inside the
+   * `SLOP_PX` band is ignored so resting contacts are left alone, and the push is
+   * clamped per tick by `solvePositionalSeparation`, so a deep overlap resolves
+   * over several ticks instead of exploding the pair apart.
+   */
+  private separateFighterPair(
+    a: Fighter,
+    b: Fighter,
+    normalX: number,
+    normalY: number
+  ): void {
+    if (!a.alive || !b.alive) return;
+    const dist = Math.hypot(b.x - a.x, b.y - a.y);
+    // 0.9 of the summed radii: enough to stop two fighters ever sharing a centre
+    // pixel, while still permitting the slight visual overlap round/polygonal
+    // silhouettes need to look like they are actually touching.
+    const minDist =
+      (this.fighterRadius(a) + this.fighterRadius(b)) * 0.9 - SLOP_PX;
+    const penetration = minDist - dist;
+    if (penetration <= 0) return;
+
+    const sep = solvePositionalSeparation({
+      penetrationPx: penetration,
+      invMassA: a.body.inverseMass,
+      invMassB: b.body.inverseMass,
+      normalX,
+      normalY,
+    });
+    if (!sep.applied) return;
+
+    // `Body.setPosition` preserves velocity by adjusting `positionPrev`, so this
+    // separates the pair without injecting any spurious momentum.
+    this.matter.body.setPosition(a.body, { x: a.x + sep.ax, y: a.y + sep.ay });
+    this.matter.body.setPosition(b.body, { x: b.x + sep.bx, y: b.y + sep.by });
+  }
+
   private handleMatterPair(
     bodyA: MatterJS.BodyType,
     bodyB: MatterJS.BodyType
@@ -180,6 +365,23 @@ export class BattleScene extends Phaser.Scene {
 
     // 1. High-Speed Dash-Ram Tackle between rival fighters!
     if (fA && fB && fA.alive && fB.alive && fA.team !== fB.team) {
+      // Degeneracy-safe contact axis for the whole fighter-vs-fighter path, plus
+      // an unconditional positional separation.
+      //
+      // This is the structural fix for fighters collapsing onto identical
+      // coordinates: the normal used to be computed *inside* individual branches
+      // as `(d / (dist || 1))`, which yields a (0,0) axis precisely when the two
+      // centres coincide — the one case that needs separating most. With a zero
+      // normal every impulse term below multiplied out to nothing, so a merged
+      // pair had no force capable of un-merging it and re-fired `collisionstart`
+      // indefinitely.
+      const pairNormal = resolveDegenerateNormal(
+        fB.x - fA.x,
+        fB.y - fA.y,
+        fB.slot > fA.slot ? 1 : -1
+      );
+      this.separateFighterPair(fA, fB, pairNormal.x, pairNormal.y);
+
       if (fA.dashInvulnMs > 0 && fA.dashHitCooldownMs <= 0 && fB.dashInvulnMs <= 0) {
         fA.dashHitCooldownMs = 300;
         const spearMult =
@@ -226,26 +428,114 @@ export class BattleScene extends Phaser.Scene {
               : 'RAMMED!!',
         });
         if (died) this.handleElimination(fA, fB, 'TRAMPLED!!');
-      } else if (
-        (fA.loadout.shape === 'donut' || fB.loadout.shape === 'donut') &&
-        fA.wallSlamCooldownMs <= 0 &&
-        fB.wallSlamCooldownMs <= 0
-      ) {
-        // TORUS PASSIVE (BUMPER RING): Pinball Bumper Counter rebound!
+      } else if (fA.loadout.shape === 'donut' || fB.loadout.shape === 'donut') {
+        // ── TORUS PASSIVE (BUMPER RING): pinball bumper counter-rebound ──────
+        // Reworked to fire only on a genuine heavy clash. The old branch had no
+        // speed test at all, so *any* contact between TORUS and an enemy fired it
+        // on every `collisionstart` (~3/s during a sustained grapple) — the
+        // reported BUMPER RING spam. It also gated on `wallSlamCooldownMs`, a
+        // field shared with wall slams, spring pads, pendulums and props, so
+        // unrelated events suppressed each other unpredictably.
         const torus = fA.loadout.shape === 'donut' ? fA : fB;
         const otherF = torus === fA ? fB : fA;
-        torus.wallSlamCooldownMs = 320;
-        otherF.wallSlamCooldownMs = 320;
-        const dx = otherF.x - torus.x;
-        const dy = otherF.y - torus.y;
-        const dist = Math.hypot(dx, dy) || 1;
+
+        // Degeneracy-safe contact axis. The old `(dx / (dist || 1))` collapsed to
+        // (0,0) once the two bodies became coincident, leaving no separating
+        // force whatsoever — the root cause of fighters merging onto one pixel.
+        const n = resolveDegenerateNormal(
+          otherF.x - torus.x,
+          otherF.y - torus.y,
+          otherF.slot > torus.slot ? 1 : -1
+        );
+
+        const relVx = otherF.body.velocity.x - torus.body.velocity.x;
+        const relVy = otherF.body.velocity.y - torus.body.velocity.y;
+        // Negative along torus→other means the pair is still approaching.
+        const vRelNormal = relVx * n.x + relVy * n.y;
+
+        const pairKey = bumperPairKey(torus.slot, otherF.slot);
+        const lastClash = this.bumperPairLastClashAt.get(pairKey);
+        const clash = shouldTriggerBumperClash({
+          vRelNormalStep: vRelNormal,
+          // AEGIS ROLL shares `dashInvulnMs` with the dash, so one test covers
+          // both active-movement states.
+          dashOrRollActive: torus.dashInvulnMs > 0 || otherF.dashInvulnMs > 0,
+          msSincePairClash:
+            lastClash === undefined ? Infinity : this.time.now - lastClash,
+        });
+        if (!clash.trigger) {
+          // Low-speed jostling: still push the pair apart, but no callout, no
+          // rebound and no chip damage.
+          this.separateFighterPair(torus, otherF, n.x, n.y);
+          return;
+        }
+        this.bumperPairLastClashAt.set(pairKey, this.time.now);
+
+        const torusSpeed = Math.hypot(
+          torus.body.velocity.x,
+          torus.body.velocity.y
+        );
+        const otherSpeed = Math.hypot(
+          otherF.body.velocity.x,
+          otherF.body.velocity.y
+        );
+        const torusWonDuel =
+          momentumDuelWinner(
+            torus.body.mass,
+            torusSpeed,
+            otherF.body.mass,
+            otherSpeed
+          ) === 'a';
+
         sound.playJump();
         torus.rig.triggerSquash(1.28, 0.78, 160);
         this.juice.comicPopup(torus.x, torus.y - 34, 'BUMPER RING!!', '#ffd32a', 22);
-        this.matter.body.setVelocity(otherF.body, {
-          x: Phaser.Math.Clamp((dx / dist) * 19, -32, 32),
-          y: Phaser.Math.Clamp((dy / dist) * 14 - 7, -32, 32),
+
+        // One pooled expanding shockwave ring at the contact midpoint.
+        this.juice.spawnShockwaveRing({
+          x: (torus.x + otherF.x) * 0.5,
+          y: (torus.y + otherF.y) * 0.5,
+          tint: 0xffd32a,
+          startScale: 0.35,
+          endScale: 1.5,
+          startAlpha: 0.85,
+          durationMs: 300,
         });
+
+        // Amplified elastic rebound along the true contact normal: proportional
+        // to how hard the pair actually collided, with a floor that preserves the
+        // pinball pop and a cap that keeps it launchable-but-fair.
+        const rebound = Phaser.Math.Clamp(
+          Math.max(BUMPER_CLASH_RESTITUTION * Math.abs(vRelNormal), 16),
+          0,
+          30
+        );
+        this.matter.body.setVelocity(otherF.body, {
+          x: Phaser.Math.Clamp(n.x * rebound, -32, 32),
+          y: Phaser.Math.Clamp(n.y * rebound * 0.74 - 7, -32, 32),
+        });
+
+        // Impact chip damage ONLY when a high-speed dash/slam wins the momentum
+        // duel, so ordinary body contact is no longer a free damage source.
+        const chip = bumperClashChipDamage({
+          winnerIsDashOrSlam: torus.dashInvulnMs > 0,
+          wonMomentumDuel: torusWonDuel,
+          winnerSpeedPxS: stepToPxPerSec(torusSpeed),
+        });
+        if (chip > 0) {
+          const died = otherF.takeHit({
+            damage: chip,
+            knockX: n.x * 6,
+            knockY: n.y * 4 - 3,
+            attacker: torus,
+            comicWord: 'BUMPER RING!!',
+            hitPointX: (torus.x + otherF.x) * 0.5,
+            hitPointY: (torus.y + otherF.y) * 0.5,
+          });
+          if (died) this.handleElimination(otherF, torus, 'BUMPER KO!!');
+        }
+
+        this.separateFighterPair(torus, otherF, n.x, n.y);
       } else {
         // Real Newtonian Mass-Conserving Body-Check & Ice-Puck Curling Domino Transfer!
         const relVx = fA.body.velocity.x - fB.body.velocity.x;
@@ -263,16 +553,24 @@ export class BattleScene extends Phaser.Scene {
           (isCurling || slow.slot !== fast.lastAttackerSlot)
         ) {
           const mFast = fast.body.mass;
-          const mSlow = Math.max(1.5, slow.body.mass);
+          // Floor tracks the recalibrated mass scale (roster mean 1.08).
+          const mSlow = Math.max(0.46, slow.body.mass);
           const massRatio = Phaser.Math.Clamp(mFast / mSlow, 0.42, 2.25);
 
           fast.wallSlamCooldownMs = 260;
           slow.wallSlamCooldownMs = 280;
           sound.playBonk();
 
-          // Newton's 3rd Law: transfer momentum from fast -> slow & recoil fast inversely by mass!
-          const nx = (slow.x - fast.x) / (Math.hypot(slow.x - fast.x, slow.y - fast.y) || 1);
-          const ny = (slow.y - fast.y) / (Math.hypot(slow.x - fast.x, slow.y - fast.y) || 1);
+          // Newton's 3rd Law: transfer momentum from fast -> slow & recoil fast
+          // inversely by mass. Oriented fast→slow and degeneracy-safe (see the
+          // `pairNormal` note above).
+          const contact = resolveDegenerateNormal(
+            slow.x - fast.x,
+            slow.y - fast.y,
+            slow.slot > fast.slot ? 1 : -1
+          );
+          const nx = contact.x;
+          const ny = contact.y;
           const postFastScale = Phaser.Math.Clamp((mFast - 0.85 * mSlow) / (mFast + mSlow), -0.55, 0.65);
           this.matter.body.setVelocity(fast.body, {
             x: Phaser.Math.Clamp(fast.body.velocity.x * postFastScale - nx * 3.5, -32, 32),
@@ -337,10 +635,68 @@ export class BattleScene extends Phaser.Scene {
     ) {
       const spd = Math.hypot(fighter.body.velocity.x, fighter.body.velocity.y);
       if (spd > 16.5) {
+        // Normal of the surface being slammed into, degeneracy-safe. `arena_wall`
+        // covers floors and ceilings as well as side walls, so the normal is taken
+        // from the actual fighter→surface direction rather than assuming a side.
+        const surf = resolveDegenerateNormal(
+          other.position.x - fighter.x,
+          other.position.y - fighter.y,
+          fighter.slot % 2 === 0 ? 1 : -1
+        );
+        const normalStep =
+          fighter.body.velocity.x * surf.x + fighter.body.velocity.y * surf.y;
+        const slam = resolveSurfaceSlam({
+          normalSpeedPxS: stepToPxPerSec(Math.abs(normalStep)),
+          msSinceTechInput: fighter.techInputAgeMs,
+          inHitstunOrLaunch: fighter.stunMs > 40,
+        });
+
+        if (slam.slam && slam.tech) {
+          // ── TECH!! — the launch is absorbed instead of eaten ───────────────
+          // No damage, rebound cut to `1 - TECH_ABSORB_RATIO` of the incoming
+          // normal speed, tumble cancelled, and a short recovery window so the
+          // player is actionable again rather than eating the full stun.
+          fighter.techInputAgeMs = null;
+          fighter.wallSlamCooldownMs = 450;
+          fighter.stunMs = Math.max(0, fighter.stunMs - slam.recoveryMs);
+          // `normalStep` is positive while moving INTO the surface (the normal
+          // points fighter→surface). Cancel that component entirely so the
+          // tangential slide is preserved, then pop back out along -n at the
+          // tech's reduced restitution (1 - TECH_ABSORB_RATIO = 0.25). Clamping
+          // at 0 keeps this sign-safe if the pair has already started separating.
+          const intoSurface = Math.max(0, normalStep);
+          const reboundStep = intoSurface * slam.restitution;
+          const absorb = intoSurface + reboundStep;
+          this.matter.body.setVelocity(fighter.body, {
+            x: fighter.body.velocity.x - surf.x * absorb,
+            y: fighter.body.velocity.y - surf.y * absorb,
+          });
+          if (slam.cancelTumble) {
+            this.matter.body.setAngularVelocity(fighter.body, 0);
+          }
+          sound.playShieldBlock();
+          this.juice.shake(0.006, 70);
+          this.juice.impactBurst(fighter.x, fighter.y, 0x48dbfb, 10);
+          this.juice.comicPopup(
+            fighter.x,
+            fighter.y - 30,
+            'TECH!!',
+            '#48dbfb',
+            28
+          );
+          fighter.rig.triggerSquash(1.16, 0.86, 120);
+          return;
+        }
+
         fighter.wallSlamCooldownMs = 450;
         sound.playBonk();
         this.juice.shake(0.012, 110);
         this.juice.impactBurst(fighter.x, fighter.y, 0xffffff, 8);
+        // NOTE: `slam.chipDamage` is deliberately NOT stacked on top here. This
+        // branch already authors flat slam damage (14) which is the shipped
+        // balance; adding kinetic chip on top would silently raise wall-slam
+        // lethality. The chip value remains used by its own unit tests and is
+        // available if the flat damage is ever replaced by the kinetic model.
         const died = fighter.takeHit({
           damage: 14,
           knockX: -fighter.body.velocity.x * 0.25,
@@ -544,8 +900,8 @@ export class BattleScene extends Phaser.Scene {
     this.recentPlayerDamage = [];
     this.roundEnding = false;
     this.activeEvent = null;
-    this.hitstopMs = 0;
-    this.physicsAccMs = 0;
+    this.resetImpactState();
+    this.physicsClock.reset();
     this.bufferedPresses.clear();
     this.matter.world.engine.timing.timeScale = 1;
     this.matter.world.setGravity(0, getPhysicsTuning().gravityY);
@@ -650,6 +1006,8 @@ export class BattleScene extends Phaser.Scene {
         existingStats: this.persistentStats.get(i),
       });
       f.onDamageTaken = (ev) => this.recordDamageCause(ev, f.isHuman);
+      f.onImpactFreeze = (victim, attacker, durationMs) =>
+        this.beginHitstop(victim, attacker, durationMs);
       this.persistentStats.set(i, f.stats);
       this.fighters.push(f);
     }
@@ -896,7 +1254,8 @@ export class BattleScene extends Phaser.Scene {
     afterCb: () => void
   ): void {
     this.roundEnding = true;
-    this.hitstopMs = 0;
+    // The K.O. slow-mo keeps simulating, so no combatant may stay frozen.
+    this.resetImpactState();
     sound.playKoSlowMo();
     this.matter.world.engine.timing.timeScale = 0.24;
 
@@ -1127,38 +1486,29 @@ export class BattleScene extends Phaser.Scene {
 
     this.juice.update(safeDt);
 
-    // Non-freezing micro-hitstop decay (never freezes VSync simulation or camera!)
-    if (this.hitstopMs > 0) {
-      this.hitstopMs = Math.max(0, this.hitstopMs - safeDt);
-    }
+    // NOTE: hitstop is no longer decayed here against the render delta. It is a
+    // real freeze now, decayed inside the fixed simulation step so the beat lasts
+    // a deterministic number of 90Hz ticks at any refresh rate. See the hitstop
+    // block at the end of `runFixedSimulationStep`.
     if (!this.roundEnding && this.matter.world.engine.timing.timeScale !== 1) {
       this.matter.world.engine.timing.timeScale = 1;
     }
 
-    // Unified Fixed-90Hz (11.1111ms) Deterministic Accumulator (max 33.33ms debt / 3 substeps)
-    // + Sub-Frame Pose Interpolation across 60Hz, 90Hz, 120Hz, 144Hz & ProMotion/VRR displays!
-    const FIXED_90HZ_MS = 1000 / 90;
-    const clampedDt = Math.min(safeDt, FIXED_90HZ_MS * 3);
-    const snappedDt =
-      clampedDt >= 10.2 && clampedDt <= 12.1 ? FIXED_90HZ_MS : clampedDt;
-    this.physicsAccMs = Math.min(
-      FIXED_90HZ_MS * 3,
-      this.physicsAccMs + snappedDt
-    );
+    // Strict fixed-timestep simulation: bank the (clamped, refresh-rate-snapped)
+    // frame delta, run as many exact 90Hz substeps as the budget allows, then
+    // hand the leftover to the renderer as an interpolation alpha.
+    const frame = this.physicsClock.advanceMs(safeDt);
+    const stepMs = this.physicsClock.fixedDtMs;
 
     let stepsRun = 0;
-    while (this.physicsAccMs + 0.0005 >= FIXED_90HZ_MS && stepsRun < 3) {
-      this.physicsAccMs = Math.max(0, this.physicsAccMs - FIXED_90HZ_MS);
-      stepsRun++;
-      this.runFixedSimulationStep(time, FIXED_90HZ_MS, currentHumanInputs);
+    for (; stepsRun < frame.steps; stepsRun++) {
+      this.runFixedSimulationStep(time, stepMs, currentHumanInputs);
+      // A round/match transition must short-circuit the remaining substeps so we
+      // never simulate into a scene that has already begun tearing down.
       if (this.roundEnding || this.matchEnded) break;
     }
 
-    const interpAlpha = Phaser.Math.Clamp(
-      this.physicsAccMs / FIXED_90HZ_MS,
-      0,
-      1
-    );
+    const interpAlpha = frame.alpha;
 
     for (const f of this.fighters) {
       if (!f.alive) continue;
@@ -1167,10 +1517,54 @@ export class BattleScene extends Phaser.Scene {
         this.camZoom,
         this.arena.projectShadowY(f.x, f.y)
       );
+      // Directional vibration on the frozen combatants during hitstop. Applied to
+      // the visual rig only, after the interpolation sync, so the pinned physics
+      // body is never perturbed and no collision is disturbed by the shake.
+      if (this.hitstopMs > 0 && this.hitstopFrozen.has(f)) {
+        const shake = hitstopShakeOffset(this.hitstopMs, this.hitstopTotalMs);
+        f.rig.root.x += shake.x;
+        f.rig.root.y += shake.y;
+      }
     }
 
     this.trajectorySight.update(time, this.fighters, this.arena);
     this.updateScrollingCamera(safeDt);
+  }
+
+  /**
+   * Substeps needed for this tick so that no fast dynamic body travels further
+   * than `CCD_DISPLACEMENT_FRACTION` of its own smallest extent in one go.
+   *
+   * Matter stores velocity in px per 60Hz base-delta, so the distance actually
+   * covered by one `stepMs` tick is `|v| * (stepMs / 16.667)`.
+   *
+   * Scans only the bodies that can reach the extreme authored velocities —
+   * fighters (which includes minions and bosses) and weapon pickups. Deliberately
+   * allocation-free: this runs on every fixed tick at 90Hz, so `Composite
+   * .allBodies` (which builds a fresh array) is not an option here.
+   */
+  private computeStepSubsteps(stepMs: number): number {
+    const deltaScale = stepMs / (1000 / 60);
+    let needed = 1;
+
+    const consider = (body: MatterJS.BodyType | undefined): void => {
+      if (!body || body.isStatic || body.isSleeping) return;
+      const b = body.bounds;
+      const w = b.max.x - b.min.x;
+      const h = b.max.y - b.min.y;
+      const disp =
+        Math.hypot(body.velocity.x, body.velocity.y) * deltaScale;
+      const n = computeCcdSubsteps(disp, w, h);
+      if (n > needed) needed = n;
+    };
+
+    for (const f of this.fighters) {
+      if (f.alive) consider(f.body);
+    }
+    for (const pk of this.weapons.pickups) {
+      if (pk && !pk.removed) consider(pk.body);
+    }
+    return needed;
   }
 
   private runFixedSimulationStep(
@@ -1296,7 +1690,9 @@ export class BattleScene extends Phaser.Scene {
             }
             f.inWater = true;
             const subFrac = Phaser.Math.Clamp(subDepth / 62, 0, 1.15);
-            const densityMult = Phaser.Math.Clamp(3.8 / f.spec.mass, 0.65, 1.38);
+            // Dimensionless buoyancy ratio: the 1.17 reference tracks the
+            // recalibrated mass scale so per-shape behaviour is preserved.
+            const densityMult = Phaser.Math.Clamp(1.17 / f.spec.mass, 0.65, 1.38);
             this.matter.body.applyForce(f.body, f.body.position, {
               x: Math.cos(f.x * 0.0095 + time * 0.0032) * 0.00018 * f.body.mass,
               y: -subFrac * (isSlime ? 0.00195 : 0.00168) * densityMult * f.body.mass,
@@ -1555,8 +1951,50 @@ export class BattleScene extends Phaser.Scene {
       (victim, atk, word) => this.handleElimination(victim, atk, word)
     );
 
-    // Fixed 90Hz deterministic Matter.js step!
-    this.matter.world.step(stepMs);
+    // Fixed 90Hz deterministic Matter.js step, with CCD gated on actual need.
+    //
+    // At 90Hz a full-size fighter travels at most ~21.3px per substep even at the
+    // extreme authored ±32-step clamps (bumper rebound, body check, hydroplane
+    // strips, spring pads) against a ~58px minimum extent — comfortably inside
+    // `CCD_DISPLACEMENT_FRACTION`, so `computeStepSubsteps` returns 1 and this
+    // costs one allocation-free pass over a handful of bodies. Only the smaller
+    // bodies (minions at radius × 0.78, weapon pickups) can exceed the budget at
+    // those same extreme velocities; when that happens the tick is subdivided so
+    // nothing tunnels through a thin platform.
+    const substeps = this.computeStepSubsteps(stepMs);
+    if (substeps <= 1) {
+      this.matter.world.step(stepMs);
+    } else {
+      const subMs = stepMs / substeps;
+      for (let i = 0; i < substeps; i++) this.matter.world.step(subMs);
+    }
+
+    // ── Hitstop: hold the frozen combatants still for the impact beat ─────────
+    // Only the attacker and victim are pinned; the camera, hazards, projectiles,
+    // pendulums and every other fighter keep simulating normally. Decay is driven
+    // by the fixed step rather than the render delta, so the freeze lasts a
+    // deterministic number of simulation ticks at any refresh rate.
+    if (this.hitstopMs > 0) {
+      if (this.hitstopFrozen.size > 0) {
+        for (const f of this.hitstopFrozen) {
+          const st = this.hitstopState.get(f);
+          if (!st || !f.alive) continue;
+          // Restoring the transform (instead of zeroing velocity) pins the pair
+          // while gravity and everything else carry on. Writing the snapshot
+          // velocity back afterwards means the launch resumes exactly where the
+          // hit left off, rather than being re-applied on release.
+          this.matter.body.setPosition(f.body, { x: st.x, y: st.y }, false);
+          this.matter.body.setAngle(f.body, st.angle, false);
+          this.matter.body.setVelocity(f.body, { x: st.vx, y: st.vy });
+          this.matter.body.setAngularVelocity(f.body, st.omega);
+        }
+      }
+      this.hitstopMs = Math.max(0, this.hitstopMs - stepMs);
+      if (this.hitstopMs <= 0) {
+        this.hitstopFrozen.clear();
+        this.hitstopState.clear();
+      }
+    }
   }
 
   private computeBaseZoom(): number {

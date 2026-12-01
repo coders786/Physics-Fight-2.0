@@ -32,6 +32,16 @@ import {
 } from '../gfx/UIFactory';
 import { storage } from '../services/storage';
 import {
+  balanceTwoLines,
+  formatChannelButtonLabel,
+  formatColorSlotBadge,
+  hatDisplayBadge,
+  isSwatchSelectedOnActiveChannel,
+  resolveSwatchContrast,
+  toMultiline,
+  wrapIntoLines,
+} from '../systems/UiText';
+import {
   AuraId,
   AuraSpec,
   EyeStyleId,
@@ -75,6 +85,24 @@ export class LockerScene extends Phaser.Scene {
   private colorPage = 0;
   private arsenalPage = 0;
   private colorChannel: ColorChannel = 'primary';
+  /**
+   * Live references to every `COLORS`-tab label that depends on `colorChannel`.
+   *
+   * Toggling between `PRIMARY BODY` and `PATTERN ACCENT` must update *every*
+   * visible swatch's `SET BODY` / `SET ACCENT` badge on the current page
+   * immediately. Keeping direct handles lets `syncColorChannelLabels()` rewrite
+   * them in place on the same frame as the toggle, so correctness no longer
+   * depends on the grid happening to be fully rebuilt.
+   */
+  private colorSwatchBadges: {
+    txt: Phaser.GameObjects.Text;
+    hex: number;
+  }[] = [];
+  private colorChannelLabels: {
+    txt: Phaser.GameObjects.Text;
+    bg: Phaser.GameObjects.Image;
+    channel: ColorChannel;
+  }[] = [];
   private previewOverrideShape: ShapeId | null = null;
   private previewOverrideSkin: SkinPatternId | null = null;
   private previewOverrideAura: AuraId | null = null;
@@ -84,7 +112,6 @@ export class LockerScene extends Phaser.Scene {
   private testShape: ShapeId | 'boss_octa' | null = null;
   private rivalPresetIdx = -1;
   private rivalPresetBanner: string | null = null;
-  private animateNextGridCascade = true;
   private previewRig!: ExpressiveRig;
   private previewWeaponIdx = 0;
   private previewShield = false;
@@ -123,7 +150,6 @@ export class LockerScene extends Phaser.Scene {
   create(): void {
     this.previewShield = false;
     this.previewWeaponIdx = 0;
-    this.animateNextGridCascade = true;
 
     this.bgImg = this.add
       .image(0, 0, 'menu_full_bg_hd')
@@ -220,7 +246,6 @@ export class LockerScene extends Phaser.Scene {
         this.previewOverrideSkin = null;
         this.previewOverrideAura = null;
         this.rivalPresetBanner = null;
-        this.animateNextGridCascade = true;
         sound.playClick();
         this.previewRig.triggerEquipPop();
         this.refreshPreviewAndGrid();
@@ -240,7 +265,6 @@ export class LockerScene extends Phaser.Scene {
         this.previewOverrideSkin = null;
         this.previewOverrideAura = null;
         this.rivalPresetBanner = null;
-        this.animateNextGridCascade = true;
         sound.playClick();
         this.previewRig.triggerEquipPop();
         this.refreshPreviewAndGrid();
@@ -534,27 +558,34 @@ export class LockerScene extends Phaser.Scene {
     }
   }
 
+  /**
+   * Attach hover feedback to a shop card.
+   *
+   * Cards mount **instantly**: there is no staggered per-index delay and no
+   * fade-in from alpha 0. The previous cascade (`delay: index * 20`, up to 240ms,
+   * starting at alpha 0 / scale 0.84) meant that switching tab or page briefly
+   * showed an empty or half-populated grid, and on slower frames the tail cards
+   * were still invisible while already hit-testable. Every card is now fully
+   * opaque, full-scale and correctly positioned on the frame it is created.
+   *
+   * Hover lift is retained — that is direct interaction feedback on a single
+   * card, not a mount transition.
+   *
+   * @param index retained for signature stability with existing call sites.
+   */
   private attachCardChoreography(
     card: Phaser.GameObjects.Container,
     hit: Phaser.GameObjects.Zone,
     index: number
   ): void {
+    void index;
     const baseY = card.y;
-    if (this.animateNextGridCascade) {
-      card.setAlpha(0);
-      card.setScale(0.84);
-      card.setY(baseY + 14);
-      this.tweens.add({
-        targets: card,
-        alpha: 1,
-        scaleX: 1,
-        scaleY: 1,
-        y: baseY,
-        duration: 240,
-        delay: Math.min(index * 20, 240),
-        ease: 'Back.easeOut',
-      });
-    }
+
+    // Guarantee the resting state explicitly: pooled slots and freshly created
+    // containers must never inherit a stale alpha/scale/offset from a previous
+    // tab's hover or cascade.
+    card.setAlpha(1).setScale(1).setY(baseY);
+    this.tweens.killTweensOf(card);
 
     hit.on('pointerover', () => {
       if (!card.active) return;
@@ -823,7 +854,6 @@ export class LockerScene extends Phaser.Scene {
           'PREV PAGE',
           () => {
             this.arsenalPage = (this.arsenalPage - 1 + totalPages) % totalPages;
-            this.animateNextGridCascade = true;
             this.refreshPreviewAndGrid();
           },
           'ui_ico_back'
@@ -837,7 +867,6 @@ export class LockerScene extends Phaser.Scene {
           `NEXT PAGE (${this.arsenalPage + 1}/${totalPages})`,
           () => {
             this.arsenalPage = (this.arsenalPage + 1) % totalPages;
-            this.animateNextGridCascade = true;
             this.refreshPreviewAndGrid();
           },
           'ui_ico_play'
@@ -855,7 +884,6 @@ export class LockerScene extends Phaser.Scene {
       }
     }
 
-    this.animateNextGridCascade = false;
   }
 
   private renderSkinsTab(
@@ -1338,11 +1366,14 @@ export class LockerScene extends Phaser.Scene {
       rare: { hex: 0x2ed573, css: '#2ed573', tag: 'RARE' },
       mythic: { hex: 0xff6b81, css: '#ff85a2', tag: 'MYTHIC' },
     };
-    const styleLabel: Record<HatSpec['artStyle'], { txt: string; css: string }> = {
-      realistic: { txt: 'REAL', css: '#fcd34d' },
-      stylized: { txt: 'STYL', css: '#f472b6' },
-      vector: { txt: 'VEC', css: '#38bdf8' },
-      pixel256: { txt: '256PX', css: '#00f5d4' },
+    // Accent colour per internal art style. The *colour language* is preserved,
+    // but the badge TEXT now comes from `hatDisplayBadge()` so players never see
+    // raw renderer codes (`STYL`, `STYL•ANIM`, `REAL•ANIM`, `VEC•ANIM`, `256PX`).
+    const styleAccentCss: Record<HatSpec['artStyle'], string> = {
+      realistic: '#fcd34d',
+      stylized: '#f472b6',
+      vector: '#38bdf8',
+      pixel256: '#00f5d4',
     };
 
     slice.forEach((ht, index) => {
@@ -1355,7 +1386,16 @@ export class LockerScene extends Phaser.Scene {
       const equipped = loadout.hat === ht.id;
       const previewingLocked = !unlocked && this.previewOverrideHat === ht.id;
       const tMeta = tierMeta[ht.tier];
-      const sMeta = styleLabel[ht.artStyle];
+      // Clean player-facing badge copy. `badge.renderMeta` carries the untouched
+      // internal art-style / animated flags, which stay the single source of truth
+      // for renderer selection below (texture baker + VFX glow).
+      const badge = hatDisplayBadge({
+        id: ht.id,
+        artStyle: ht.artStyle,
+        animated: ht.animated,
+        tier: ht.tier,
+      });
+      const sCss = styleAccentCss[badge.renderMeta.artStyle];
 
       const item = this.add.container(x, y);
       const borderCol = equipped
@@ -1369,7 +1409,8 @@ export class LockerScene extends Phaser.Scene {
       const g = uiPanel(this, 0, 0, 170, 184, borderCol, 'card');
       item.add(g);
 
-      // Top-right Tier Badge + Top-left Art-Style / Animated Badge
+      // Top-right Rarity Badge + Top-left Category Badge (e.g. RETRO PIXEL, MECHA,
+      // ROYAL, ARCANE). Widths are sized to the label so nothing is clipped.
       const tagBg = uiPanel(this, 49, -74, 54, 18, tMeta.hex, 'recessed');
       const tierTxt = this.add
         .text(49, -74, tMeta.tag, {
@@ -1381,22 +1422,37 @@ export class LockerScene extends Phaser.Scene {
         })
         .setOrigin(0.5);
 
-      const badgeLabel = ht.animated ? `${sMeta.txt}•ANIM` : sMeta.txt;
-      const styleBg = uiPanel(this, -41, -74, 72, 18, ht.vfxHex ?? 0x334155, 'recessed');
+      const styleBg = uiPanel(this, -42, -74, 78, 18, ht.vfxHex ?? 0x334155, 'recessed');
       const styleTxt = this.add
-        .text(-41, -74, badgeLabel, {
+        .text(-42, -74, badge.category, {
           fontFamily: '"Trebuchet MS", sans-serif',
           fontSize: '8.5px',
           fontStyle: 'bold',
-          color: ht.animated ? '#fef08a' : sMeta.css,
+          color: badge.animated ? '#fef08a' : sCss,
           resolution: 2,
         })
         .setOrigin(0.5);
       item.add([tagBg, tierTxt, styleBg, styleTxt]);
 
+      // Explicit `ANIMATED` strip for flipbook/VFX hats, so "this hat moves" is a
+      // plain word rather than an `•ANIM` suffix on a renderer code.
+      if (badge.animated) {
+        const animBg = uiPanel(this, 0, -56, 118, 13, ht.vfxHex ?? 0x334155, 'recessed');
+        const animTxt = this.add
+          .text(0, -56, '✦ ANIMATED', {
+            fontFamily: '"Trebuchet MS", sans-serif',
+            fontSize: '8px',
+            fontStyle: 'bold',
+            color: '#fef08a',
+            resolution: 2,
+          })
+          .setOrigin(0.5);
+        item.add([animBg, animTxt]);
+      }
+
       // Miniature Fighter Bust wearing the hat on player's equipped shape/skin!
       const bustY = -18;
-      if (ht.animated && ht.vfxHex && this.textures.exists('fx_proj_glow')) {
+      if (badge.renderMeta.animated && ht.vfxHex && this.textures.exists('fx_proj_glow')) {
         item.add(
           this.add
             .image(0, bustY - 18, 'fx_proj_glow')
@@ -1621,19 +1677,15 @@ export class LockerScene extends Phaser.Scene {
     }
     item.add(nameTxt);
 
-    let cleanTag = sk.tagline;
-    if (cleanTag.length > 36) {
-      const clause = cleanTag.split(/\s+[&•—]\s+/)[0].trim();
-      if (clause.length >= 16 && clause.length <= 35) {
-        cleanTag = /[.!]$/.test(clause) ? clause : `${clause}!`;
-      } else {
-        const words = cleanTag
-          .slice(0, 34)
-          .replace(/\s+\S*$/, '')
-          .replace(/\s+(with|and|of|in|on|to|the|a|an|&)$/i, '');
-        cleanTag = `${words.replace(/[&,•\-]+$/, '').trim()}!`;
-      }
-    }
+    // Skins tagline: wrap, never chop. The old code hard-sliced the tagline at
+    // 34 chars and re-appended a "!", which mangled author-written copy (e.g.
+    // "Thin-film holographic interference & pixel prism glints!" became
+    // "Thin-film holographic interference & pixel!"). The card has room for
+    // three 8.2px lines at the 97px wrap width (~22 chars each), and the
+    // longest shipped tagline is 56 chars — so nothing needs to be cut.
+    const cleanTag = toMultiline(
+      wrapIntoLines(sk.tagline, { maxCharsPerLine: 22, maxLines: 3 })
+    );
     const descTxt = this.add
       .text(-16, -10, cleanTag, {
         fontFamily: '"Trebuchet MS", sans-serif',
@@ -1696,6 +1748,10 @@ export class LockerScene extends Phaser.Scene {
     const accName =
       COLORS.find((c) => c.hex === activeAccent)?.name ?? 'Custom';
 
+    // Fresh label registries for this render pass.
+    this.colorSwatchBadges = [];
+    this.colorChannelLabels = [];
+
     const makeChannelBtn = (
       bx: number,
       ch: ColorChannel,
@@ -1734,23 +1790,27 @@ export class LockerScene extends Phaser.Scene {
       hit.on('pointerdown', () => {
         sound.playClick();
         this.colorChannel = ch;
+        // Update every channel-dependent label on the CURRENT page synchronously,
+        // before (and independently of) the full grid rebuild.
+        this.syncColorChannelLabels(loadout);
         this.refreshPreviewAndGrid();
       });
 
       c.add([g, dot, t, hit]);
       this.gridContainer.add(c);
+      this.colorChannelLabels.push({ txt: t, bg: g, channel: ch });
     };
 
     makeChannelBtn(
       664,
       'primary',
-      `PRIMARY BODY: ${primName}`,
+      formatChannelButtonLabel('primary', primName),
       loadout.colorHex
     );
     makeChannelBtn(
       1032,
       'accent',
-      `PATTERN ACCENT: ${accName}`,
+      formatChannelButtonLabel('accent', accName),
       activeAccent
     );
 
@@ -1775,20 +1835,28 @@ export class LockerScene extends Phaser.Scene {
 
       const isPrimary = loadout.colorHex === col.hex;
       const isAccent = activeAccent === col.hex;
-      const selectedOnActive =
-        this.colorChannel === 'primary' ? isPrimary : isAccent;
+      const selectedOnActive = isSwatchSelectedOnActiveChannel(
+        this.colorChannel,
+        isPrimary,
+        isAccent
+      );
 
       const samplePrimary =
         this.colorChannel === 'primary' ? col.hex : loadout.colorHex;
       const sampleAccent =
         this.colorChannel === 'accent' ? col.hex : activeAccent;
 
+      // Generalised swatch legibility: dark entries such as `Obsidian Night` get
+      // their fill and rim lifted so they stay distinguishable from the dark card
+      // body, and the badge label colour is picked by WCAG contrast ratio. This
+      // replaces the previous hard-coded `col.hex === 0x22283e` one-off, which
+      // only ever fixed a single swatch.
+      const contrast = resolveSwatchContrast(col.hex, {
+        selected: selectedOnActive,
+      });
+
       const card = this.add.container(x, y);
-      const rimHex = selectedOnActive
-        ? 0x2ed573
-        : col.hex === 0x22283e
-        ? 0x6c7ae0
-        : col.hex;
+      const rimHex = selectedOnActive ? 0x2ed573 : contrast.rimHex;
       const cardBg = uiPanel(this, 0, 0, 170, 96, rimHex, 'card');
       card.add(cardBg);
 
@@ -1799,7 +1867,7 @@ export class LockerScene extends Phaser.Scene {
         const swatch = this.add
           .image(-49, -3, 'ui_color_swatch')
           .setScale(0.76 * HD_SCALE)
-          .setTint(col.hex === 0x22283e ? 0x424c72 : col.hex);
+          .setTint(contrast.fillHex);
         card.add(swatch);
         if (this.colorChannel === 'accent' || isAccent) {
           const ring = this.add
@@ -1839,27 +1907,27 @@ export class LockerScene extends Phaser.Scene {
       }
       card.add(nameTxt);
 
-      const roleBadge =
-        isPrimary && isAccent
-          ? '★ BODY + ACCENT'
-          : isPrimary
-          ? '★ PRIMARY BODY'
-          : isAccent
-          ? '◆ ACCENT COLOR'
-          : this.colorChannel === 'primary'
-          ? 'SET BODY'
-          : 'SET ACCENT';
+      // Badge copy is a pure function of (channel, isPrimary, isAccent), and the
+      // live Text handle is registered so `syncColorChannelLabels()` can rewrite
+      // every visible card the instant the channel toggles — no page switch and
+      // no dependency on the grid rebuild ordering.
+      const roleBadge = formatColorSlotBadge({
+        channel: this.colorChannel,
+        isPrimary,
+        isAccent,
+      });
 
       const statusTxt = this.add
         .text(-15, 12, roleBadge, {
           fontFamily: '"Trebuchet MS", sans-serif',
           fontSize: '10.5px',
           fontStyle: 'bold',
-          color: selectedOnActive ? '#2ed573' : '#ffd32a',
+          color: contrast.labelCss,
           resolution: 2,
         })
         .setOrigin(0, 0.5);
       card.add(statusTxt);
+      this.colorSwatchBadges.push({ txt: statusTxt, hex: col.hex });
 
       const hit = this.add
         .zone(0, 0, 168, 98)
@@ -1879,6 +1947,9 @@ export class LockerScene extends Phaser.Scene {
         storage.save();
         sound.playClick();
         this.previewRig.triggerEquipPop();
+        // Equipping a colour changes which swatches are `★ PRIMARY BODY` /
+        // `◆ ACCENT COLOR`, so refresh every visible badge on this page at once.
+        this.syncColorChannelLabels(loadout);
         this.refreshPreviewAndGrid();
       });
 
@@ -1896,7 +1967,6 @@ export class LockerScene extends Phaser.Scene {
         'PALETTE 1 (16)',
         () => {
           this.colorPage = 0;
-          this.animateNextGridCascade = true;
           this.refreshPreviewAndGrid();
         },
         'ui_ico_back'
@@ -1910,21 +1980,83 @@ export class LockerScene extends Phaser.Scene {
         'NEW COLORS 2 (16)',
         () => {
           this.colorPage = this.colorPage === 0 ? 1 : 0;
-          this.animateNextGridCascade = true;
           this.refreshPreviewAndGrid();
         },
         'ui_ico_play'
       );
       const pageTxt = this.add
-        .text(848, 652, `PAGE ${this.colorPage + 1} / ${totalPages} • 32 COLORS`, {
-          fontFamily: '"Trebuchet MS", sans-serif',
-          fontSize: '11.5px',
-          fontStyle: 'bold',
-          color: '#ffd32a',
-          resolution: 2,
-        })
+        .text(
+          848,
+          652,
+          `PAGE ${this.colorPage + 1} / ${totalPages} • ${COLORS.length} COLORS`,
+          {
+            fontFamily: '"Trebuchet MS", sans-serif',
+            fontSize: '11.5px',
+            fontStyle: 'bold',
+            color: '#ffd32a',
+            resolution: 2,
+          }
+        )
         .setOrigin(0.5);
       this.gridContainer.add([prevBtn, nextBtn, pageTxt]);
+    }
+  }
+
+  /**
+   * Rewrite every channel-dependent label on the `COLORS` tab in place.
+   *
+   * Called synchronously from the channel toggle and from a swatch selection, so
+   * all visible cards on the CURRENT page flip their `SET BODY` / `SET ACCENT`
+   * badge — and both channel buttons flip their active state — on the very same
+   * frame as the click. A full grid rebuild follows immediately afterwards; this
+   * method makes the sync guarantee structural rather than something that merely
+   * falls out of rebuild ordering, so it keeps holding if the colour grid is ever
+   * moved onto the pooled-slot fast path that the other tabs already use.
+   */
+  private syncColorChannelLabels(loadout: FighterLoadout): void {
+    const activeAccent = resolveAccentColorHex(
+      loadout.colorHex,
+      loadout.accentColorHex
+    );
+
+    // 1. Channel toggle buttons: the active one is amber with ink-dark text.
+    for (const entry of this.colorChannelLabels) {
+      if (!entry.txt.active) continue;
+      const active = entry.channel === this.colorChannel;
+      entry.txt.setColor(active ? '#070914' : '#ffffff');
+      entry.bg
+        .setTexture(
+          getExactButtonTex(
+            this,
+            346,
+            32,
+            active ? 0xffbe0b : 0x6c5ce7,
+            active ? 'tab_active' : 'pill'
+          )
+        )
+        .setScale(HD_SCALE);
+    }
+
+    // 2. Every visible swatch badge on the current page.
+    for (const badge of this.colorSwatchBadges) {
+      if (!badge.txt.active) continue;
+      const isPrimary = loadout.colorHex === badge.hex;
+      const isAccent = activeAccent === badge.hex;
+      const selected = isSwatchSelectedOnActiveChannel(
+        this.colorChannel,
+        isPrimary,
+        isAccent
+      );
+      badge.txt.setText(
+        formatColorSlotBadge({
+          channel: this.colorChannel,
+          isPrimary,
+          isAccent,
+        })
+      );
+      badge.txt.setColor(
+        resolveSwatchContrast(badge.hex, { selected }).labelCss
+      );
     }
   }
 
@@ -2181,26 +2313,40 @@ export class LockerScene extends Phaser.Scene {
     const cardBg = uiPanel(this, 0, 0, 170, 104, borderCol, 'card');
     item.add(cardBg);
 
-    const img = this.add.image(0, -17, iconTex);
+    // Weapon icon is nudged up and capped slightly smaller so the name block can
+    // use two full lines without colliding with the charge-badge row.
+    const img = this.add.image(0, -22, iconTex);
     const maxDim = Math.max(img.width, img.height, 1);
-    img.setScale(Math.min(HD_SCALE * 1.12, 68 / maxDim));
+    img.setScale(Math.min(HD_SCALE * 1.12, 56 / maxDim));
     item.add(img);
 
-    const shortTitle = title.length > 24 ? `${title.slice(0, 23)}…` : title;
+    // Weapon names wrap onto up to two BALANCED lines instead of being sliced at
+    // 24 characters with an ellipsis. This is what previously rendered
+    // `HYDRA-4 MICRO-MISSILE P…`, `MK-14 TRACKER SMART-C…`,
+    // `GAU-8 VULCAN ROTARY GA…`, `MURAMASA GUNBLADE REVO…` and
+    // `CHAMPIONSHIP BOXING GLOV…`; all five now show in full.
+    const nameLines = balanceTwoLines(title, 24);
+    const singleLine = nameLines.length <= 1;
     const nameTxt = this.add
-      .text(0, 19, shortTitle, {
+      .text(0, singleLine ? 16 : 9, toMultiline(nameLines), {
         fontFamily: '"Trebuchet MS", sans-serif',
-        fontSize: title.length > 18 ? '9.8px' : '11px',
+        fontSize: singleLine ? (title.length > 18 ? '9.8px' : '11px') : '9.5px',
         fontStyle: 'bold',
         color: '#ffffff',
         align: 'center',
+        lineSpacing: 1,
         resolution: 2,
       })
-      .setOrigin(0.5);
+      .setOrigin(0.5, singleLine ? 0.5 : 0);
+    // Final safety net: if a name is still wider than the card, shrink the glyphs
+    // rather than truncate them. Nothing in ARSENAL ever ends in `…` again.
+    if (nameTxt.width > 158) {
+      nameTxt.setScale(158 / nameTxt.width);
+    }
     item.add(nameTxt);
 
     const badgeTxt = this.add
-      .text(0, 36, selected ? `★ PREVIEWING (${barLabel})` : `${barLabel} • TEST`, {
+      .text(0, 41, selected ? `★ PREVIEWING (${barLabel})` : `${barLabel} • TEST`, {
         fontFamily: '"Trebuchet MS", sans-serif',
         fontSize: '10px',
         fontStyle: 'bold',
@@ -2455,7 +2601,6 @@ export class LockerScene extends Phaser.Scene {
     hit.on('pointerdown', () => {
       sound.playClick();
       this.activeTab = id;
-      this.animateNextGridCascade = true;
       if (id !== 'shape') this.previewOverrideShape = null;
       if (id !== 'skin') this.previewOverrideSkin = null;
       if (id !== 'aura') this.previewOverrideAura = null;

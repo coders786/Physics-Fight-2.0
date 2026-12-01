@@ -1,6 +1,10 @@
 import Phaser from 'phaser';
 import { multiKeyboard } from '../services/multiKeyboard';
 import { storage } from '../services/storage';
+import {
+  resolveShield,
+  resolveTurretSnap,
+} from './InputBindings';
 import { PlayerInputState } from '../types';
 
 export interface TouchControlState {
@@ -328,12 +332,20 @@ export class InputManager {
       (throwHeld && !edge.prevThrow) || Boolean(pad?.throwPressed);
     edge.prevThrow = throwHeld;
 
-    // Dedicated Shield key (G / K) + stationary neutral-S crouch block fallback
-    const explicitShield = isDown('KeyG') || isDown('KeyK');
-    const stationaryDownBlock =
-      !aimClutch && !atkHeld && rawX === 0 && rawY > 0.5;
-    const shieldHeld =
-      explicitShield || stationaryDownBlock || Boolean(pad?.crouchShield);
+    // Dedicated shield keys (G / K) only. Each isolated keyboard slot owns a
+    // private WASD cluster, so `S` must stay a pure movement/aim-down axis here
+    // too — the stationary-S crouch guard is removed for the same reason as P1.
+    const shield = resolveShield({
+      explicitShieldDown: isDown('KeyG') || isDown('KeyK'),
+      padShieldDown: Boolean(pad?.crouchShield),
+      aimClutch,
+      attackHeld: atkHeld,
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      allowStationaryDownGuard: false,
+    });
+    const explicitShield = shield.explicitShield;
+    const shieldHeld = shield.shieldHeld;
     const shieldPressed =
       (shieldHeld && !edge.prevShield) || Boolean(pad?.shieldPressed);
     edge.prevShield = shieldHeld;
@@ -342,11 +354,14 @@ export class InputManager {
     const aimX = usePadAim ? pad!.aimX : rawX;
     const aimY = usePadAim ? pad!.aimY : rawY;
     // All 8 WASD directions (including W+Attack anti-air & S/S+D/S+A down-aim) snap crisply!
-    const turretSnap =
-      !usePadAim &&
-      ((rawX !== 0 && rawY !== 0) ||
-        (rawY < 0 && (atkHeld || spaceHeld)) ||
-        (rawY > 0 && !stationaryDownBlock));
+    const turretSnap = resolveTurretSnap({
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      attackHeld: atkHeld,
+      jumpHeld: spaceHeld,
+      usingAnalogAim: usePadAim,
+      downAxisIsFree: shield.downAxisIsFree,
+    });
 
     return {
       moveX: Phaser.Math.Clamp(mx, -1, 1),
@@ -465,14 +480,31 @@ export class InputManager {
     edge.prevThrow = throwHeld;
     this.touchState.throwJustPressed = false;
 
-    // Dedicated G key (plus K only in 1P solo mode) + stationary neutral-S crouch block
-    const explicitShield =
-      Boolean(k && (k.G.isDown || (singleHumanMode && k.K.isDown))) ||
-      Boolean(this.touchState.shieldDown);
-    const stationaryDownBlock =
-      !aimClutch && !atkHeld && rawX === 0 && rawY > 0.5;
-    const shieldHeld =
-      explicitShield || stationaryDownBlock || Boolean(pad?.crouchShield);
+    // AEGIS SHIELD is a DEDICATED-CONTROL-ONLY ability for P1: the bound `G` key
+    // (plus `K` when P1 has the keyboard to themselves), the on-screen touch
+    // shield button, or a gamepad trigger. `S` is never a shield input.
+    //
+    // This removes the old `stationary neutral-S crouch block` fallback, which
+    // collided with `S` being WASD-Down: holding S on the ground used to raise the
+    // shield *and* aim down simultaneously, and it suppressed `turretSnap` so the
+    // reticle never snapped to the downward compass angle. S now cleanly aims down
+    // (and triggers the mid-air fast-fall / Down+Dash Meteor Slam) with no
+    // accidental Aegis Shield.
+    const shieldKeysDown = Boolean(
+      k && (k.G.isDown || (singleHumanMode && k.K.isDown))
+    );
+    const shield = resolveShield({
+      explicitShieldDown: shieldKeysDown,
+      touchShieldDown: this.touchState.shieldDown,
+      padShieldDown: Boolean(pad?.crouchShield),
+      aimClutch,
+      attackHeld: atkHeld,
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      allowStationaryDownGuard: false,
+    });
+    const explicitShield = shield.explicitShield;
+    const shieldHeld = shield.shieldHeld;
     const shieldPressed =
       (shieldHeld && !edge.prevShield) || Boolean(pad?.shieldPressed);
     edge.prevShield = shieldHeld;
@@ -480,10 +512,14 @@ export class InputManager {
     let aimX = rawX;
     let aimY = rawY;
     let directAim = false;
-    const turretSnap =
-      (rawX !== 0 && rawY !== 0) ||
-      (rawY < 0 && (atkHeld || spaceHeld)) ||
-      (rawY > 0 && !stationaryDownBlock);
+    const turretSnap = resolveTurretSnap({
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      attackHeld: atkHeld,
+      jumpHeld: spaceHeld,
+      usingAnalogAim: false,
+      downAxisIsFree: shield.downAxisIsFree,
+    });
 
     if (
       Math.hypot(this.touchState.aimStickX, this.touchState.aimStickY) > 0.18
@@ -587,17 +623,25 @@ export class InputManager {
       (atkHeld && !edge.prevAttack) || Boolean(pad?.attackPressed);
     edge.prevAttack = atkHeld;
 
-    // P2 Shield: Forward-Slash `/` or Numpad 2 or Quotes `'` in IJKL mode (plus stationary Down/K guard)
-    const explicitShield = Boolean(
-      k &&
-        (k.FORWARD_SLASH.isDown ||
-          k.NUM2.isDown ||
-          (allowIjkl && k.QUOTES.isDown))
-    );
-    const stationaryDownBlock =
-      !aimClutch && !atkHeld && rawX === 0 && rawY > 0.5;
-    const shieldHeld =
-      explicitShield || stationaryDownBlock || Boolean(pad?.crouchShield);
+    // P2 Shield: Forward-Slash `/` or Numpad 2 or Quotes `'` in IJKL mode.
+    // The stationary Down/K crouch guard is removed so P2's down axis stays a
+    // pure aim-down / fast-fall input, exactly like P1's `S`.
+    const shield = resolveShield({
+      explicitShieldDown: Boolean(
+        k &&
+          (k.FORWARD_SLASH.isDown ||
+            k.NUM2.isDown ||
+            (allowIjkl && k.QUOTES.isDown))
+      ),
+      padShieldDown: Boolean(pad?.crouchShield),
+      aimClutch,
+      attackHeld: atkHeld,
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      allowStationaryDownGuard: false,
+    });
+    const explicitShield = shield.explicitShield;
+    const shieldHeld = shield.shieldHeld;
     const shieldPressed =
       (shieldHeld && !edge.prevShield) || Boolean(pad?.shieldPressed);
     edge.prevShield = shieldHeld;
@@ -623,11 +667,14 @@ export class InputManager {
     edge.prevThrow = throwHeld;
 
     const usePadAim = Boolean(pad && Math.hypot(pad.aimX, pad.aimY) > 0.24);
-    const turretSnap =
-      !usePadAim &&
-      ((rawX !== 0 && rawY !== 0) ||
-        (rawY < 0 && (atkHeld || altJumpHeld)) ||
-        (rawY > 0 && !stationaryDownBlock));
+    const turretSnap = resolveTurretSnap({
+      rawMoveX: rawX,
+      rawMoveY: rawY,
+      attackHeld: atkHeld,
+      jumpHeld: altJumpHeld,
+      usingAnalogAim: usePadAim,
+      downAxisIsFree: shield.downAxisIsFree,
+    });
 
     return {
       moveX: Phaser.Math.Clamp(mx, -1, 1),

@@ -18,33 +18,14 @@ export interface DroppedPickup {
   thrownHotMs: number;
   ttlMs: number;
   removed?: boolean;
+  /** Consecutive ticks this pickup has been under the resting thresholds. */
+  settleTicks?: number;
+  /** True once its residual velocity has been zeroed and it is holding still. */
+  settled?: boolean;
 }
 
 export interface Projectile {
-  kind:
-    | 'pellet'
-    | 'laser'
-    | 'portal_shot'
-    | 'shuriken'
-    | 'banana_lob'
-    | 'harpoon'
-    | 'ice_bolt'
-    | 'magnet_orb'
-    | 'buzzsaw'
-    | 'rocket'
-    | 'fireball'
-    | 'mortar_shell'
-    | 'gale_glaive'
-    | 'cryo_grenade'
-    | 'shock_orb'
-    | 'solar_meteor'
-    | 'jet_piano'
-    | 'micro_missile'
-    | 'smart_dart'
-    | 'vulcan_slug'
-    | 'katana_wave'
-    | 'razor_card'
-    | 'astral_bolt';
+  kind: ProjectileKind;
   owner: Fighter;
   x: number;
   y: number;
@@ -143,6 +124,26 @@ interface ActiveGrappleTether {
   ttlMs: number;
   cableLine: Phaser.GameObjects.Image;
 }
+
+// Projectile → weapon attribution lives in a pure, Phaser-free module so the
+// HUD labels can be unit-tested in plain Node. Re-exported here unchanged so
+// every existing `from './WeaponSystem'` import site keeps working.
+import { resolveProjectileAttribution } from './ProjectileAttribution';
+import {
+  advanceSettleCounter,
+  isRestingVelocity,
+  SETTLE_TICKS,
+  SLOP_PX,
+} from './RigidBodyCore';
+import type { ProjectileKind } from './ProjectileAttribution';
+export {
+  ALL_PROJECTILE_KINDS,
+  getProjectileAttributionTable,
+  PROJECTILE_SOURCE_WEAPON,
+  resolveProjectileAttribution,
+  UNATTRIBUTED_PROJECTILE_LABEL,
+} from './ProjectileAttribution';
+export type { ProjectileAttribution, ProjectileKind } from './ProjectileAttribution';
 
 export class WeaponSystem {
   private scene: Phaser.Scene;
@@ -598,7 +599,9 @@ export class WeaponSystem {
       // Newtonian Mass-Scaled Recoil (J_recoil / m_shooter): nimble lightweights rocket-jump, heavy anvils plant firm!
       const massRecoilScale = fighter.isBoss
         ? 0.35
-        : Phaser.Math.Clamp(3.5 / fighter.spec.mass, 0.58, 1.52);
+        // Dimensionless ratio: the 1.08 reference tracks the recalibrated mass
+        // scale (roster mean 1.08) so recoil feel per shape is preserved.
+        : Phaser.Math.Clamp(1.08 / fighter.spec.mass, 0.58, 1.52);
       const effRecoil = wSpec.recoil * massRecoilScale;
       this.scene.matter.body.setVelocity(fighter.body, {
         x: safeClamp(fighter.body.velocity.x - nx * effRecoil, -34, 34),
@@ -2815,7 +2818,9 @@ export class WeaponSystem {
       const body = this.scene.matter.bodies.rectangle(targetX, -90, 108, 72, {
         restitution: 0.25,
         friction: 0.4,
-        density: 0.012,
+        // Scaled with the recalibrated mass scale so the piano stays ~27x a
+        // fighter rather than becoming an unstoppable 3x-heavier boulder.
+        density: 0.003709,
         label: 'falling_piano',
       });
       this.scene.matter.world.add(body);
@@ -2878,21 +2883,18 @@ export class WeaponSystem {
       this.onHitstop?.(38);
     }
 
-    // Expanding blast radius ring so players clearly see exact shockwave perimeter!
-    const blastRing = this.scene.add
-      .image(cx, cy, 'p_ring')
-      .setTint(isSolarSupernova ? 0xffd32a : 0xff6b81)
-      .setScale(0.28 * HD_SCALE)
-      .setAlpha(0.92)
-      .setDepth(32);
-    this.scene.tweens.add({
-      targets: blastRing,
-      scaleX: (radius / 26) * HD_SCALE,
-      scaleY: (radius / 26) * HD_SCALE,
-      alpha: 0,
-      duration: isSolarSupernova ? 330 : 260,
-      ease: 'Cubic.easeOut',
-      onComplete: () => blastRing.destroy(),
+    // Expanding blast radius ring so players clearly see exact shockwave
+    // perimeter! Served from JuiceManager's ring pool — no per-explosion
+    // Image allocation/destroy churn during TNT chains and supernovas.
+    this.juice.spawnShockwaveRing({
+      x: cx,
+      y: cy,
+      tint: isSolarSupernova ? 0xffd32a : 0xff6b81,
+      startScale: 0.28 * HD_SCALE,
+      endScale: (radius / 26) * HD_SCALE,
+      startAlpha: 0.92,
+      durationMs: isSolarSupernova ? 330 : 260,
+      depth: 32,
     });
 
     arena.damageAtRadius(cx, cy, radius, damage);
@@ -3253,6 +3255,36 @@ export class WeaponSystem {
       pk.ttlMs -= safeDt;
       pk.thrownHotMs = Math.max(0, pk.thrownHotMs - safeDt);
 
+      // ── Resting settle: kill the micro-vibration on landed pickups ──────────
+      // A dropped weapon resting on a platform was re-corrected by Matter's
+      // positional solver every tick, and the container faithfully synced that
+      // sub-pixel jitter into a visible buzz (the vibrating pickup reported in
+      // Round 3). Once the body has stayed under the sleep thresholds
+      // (|vx|,|vy| < 6 px/s and |omega| < 0.08 rad/s) for SETTLE_TICKS
+      // consecutive steps, its residual velocity is zeroed once and rotation
+      // stops being re-synced.
+      //
+      // Zeroing ONCE rather than every tick is what makes this safe: a pickup
+      // caught mid-air at the apex of its arc immediately re-accelerates under
+      // gravity, drops back below the settle count, and never hovers.
+      pk.body.slop = SLOP_PX;
+      const pkResting = isRestingVelocity({
+        vx: pk.body.velocity.x,
+        vy: pk.body.velocity.y,
+        omega: pk.body.angularVelocity,
+        grounded: true,
+      });
+      pk.settleTicks = advanceSettleCounter(pk.settleTicks ?? 0, pkResting);
+      if (pk.settleTicks >= SETTLE_TICKS) {
+        if (!pk.settled) {
+          pk.settled = true;
+          this.scene.matter.body.setVelocity(pk.body, { x: 0, y: 0 });
+          this.scene.matter.body.setAngularVelocity(pk.body, 0);
+        }
+      } else if (pk.settled) {
+        pk.settled = false;
+      }
+
       pk.container.setPosition(pk.body.position.x, pk.body.position.y);
       // Buoyant weapon pickups float on Ocean waves & parachutes ride Lava thermal updrafts!
       const pkSurfY = arena.getWaterSurfaceY(pk.body.position.x, time);
@@ -3299,7 +3331,7 @@ export class WeaponSystem {
           pk.dropShadowImg = null;
           pk.body.frictionAir = 0.015;
         }
-      } else {
+      } else if (!pk.settled) {
         pk.container.setRotation(pk.body.angle);
       }
 
@@ -4455,24 +4487,8 @@ export class WeaponSystem {
 
             const leverSpin =
               Phaser.Math.Clamp((p.y - f.y) / 30, -1, 1) * 0.36;
-            const projSourceMap: Partial<Record<Projectile['kind'], [string, string]>> = {
-              pellet: ['DOOMSTICK SHOTGUN', 'weapon_shotgun'],
-              laser: ['PRISM RAILGUN', 'weapon_laser'],
-              portal_shot: ['WARP PORTAL', 'weapon_portal'],
-              shuriken: ['CHAKRA SAW', 'weapon_shuriken'],
-              ice_bolt: ['CRYO FREEZE RAY', 'weapon_ice_ray'],
-              magnet_orb: ['SUPER MAGNET', 'weapon_magnet'],
-              buzzsaw: ['NEON HECKSAW', 'weapon_buzzsaw'],
-              fireball: ['NAPALM TORCH', 'weapon_flamethrower'],
-              gale_glaive: ['GALE GLAIVE', 'weapon_boomerang_blade'],
-              shock_orb: ['THUNDERBOLT ORB', 'weapon_shock_cannon'],
-              smart_dart: ['MK-14 SMART CARBINE', 'weapon_smart_rifle'],
-              vulcan_slug: ['GAU-8 VULCAN GATLING', 'weapon_minigun'],
-              katana_wave: ['MURAMASA GUNBLADE', 'weapon_katana_gun'],
-              razor_card: ['ROYAL RAZOR DECK', 'weapon_cards'],
-              astral_bolt: ['ASTRAL MAGE STAFF', 'weapon_mage_staff'],
-            };
-            const [pLabel, pIcon] = projSourceMap[p.kind] ?? ['PROJECTILE', 'ui_ico_shoot'];
+            const { label: pLabel, iconKey: pIcon } =
+              resolveProjectileAttribution(p.kind);
             const died = f.takeHit({
               damage: p.damage,
               knockX: safeClamp((p.vx / spd) * p.knockback, -36, 36),

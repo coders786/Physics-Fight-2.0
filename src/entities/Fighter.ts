@@ -8,10 +8,23 @@ import {
 } from '../gfx/ProceduralTextures';
 import { JuiceManager } from '../systems/JuiceManager';
 import {
-  computeGroundedKnockback,
+  applyDirectionalInfluence,
+  computeHitstopMs,
+  computeHitstunMs,
+  computeWeightScaledKnockback,
+  knockbackVector,
+  TECH_WINDOW_MS,
+} from '../systems/CombatFeel';
+import {
   getPhysicsTuning,
   stepRealVelocityDamping,
 } from '../systems/PhysicsTuning';
+import {
+  pxPerSecToStep,
+  SLOP_PX,
+  stepToPxPerSec,
+} from '../systems/RigidBodyCore';
+import { formatDamagePopup } from '../systems/UiText';
 import {
   DamageCauseEvent,
   FighterLoadout,
@@ -80,6 +93,12 @@ export class Fighter {
   public attackCooldownMs = 0;
   public portalCooldownMs = 0;
   public wallSlamCooldownMs = 0;
+  /**
+   * Milliseconds since the tech input was last pressed, or `null` when the buffer
+   * has expired. Read by the wall-slam branch in `BattleScene` and fed straight
+   * into `resolveSurfaceSlam` as `msSinceTechInput`.
+   */
+  public techInputAgeMs: number | null = null;
   public wallSlideNormalX = 0;
   public inWater = false;
   private waterSplashCooldownMs = 0;
@@ -87,6 +106,19 @@ export class Fighter {
   public lastAttackerSlot: number | null = null;
   public lastDamageCause = '';
   public onDamageTaken?: (ev: DamageCauseEvent) => void;
+  /**
+   * Emitted on every landed hit so the battle scene can run a real hitstop freeze.
+   *
+   * Carries the victim, the attacker (when known) and a freeze duration derived
+   * from impact energy. This replaces the old write-only `BattleScene.hitstopMs`
+   * accumulator, which was fed by a dozen call sites and decayed every frame but
+   * never actually gated the simulation, input or rendering.
+   */
+  public onImpactFreeze?: (
+    victim: Fighter,
+    attacker: Fighter | null,
+    durationMs: number
+  ) => void;
   public onIceSurface = false;
   public surfaceHazardCooldownMs = 0;
   public inRestZone = false;
@@ -339,6 +371,10 @@ export class Fighter {
       restitution: effBounce,
       friction: this.getBaseFriction(),
       frictionAir: this.spec.id === 'ghost' ? 0.02 : 0.0105,
+      // Penetration tolerance for positional correction. Matter ships 0.05; the
+      // requested 0.5px lets resting contacts settle inside a small band instead
+      // of being pushed apart every tick, which is what produces the buzz.
+      slop: SLOP_PX,
       label: `fighter_${this.slot}`,
     };
 
@@ -385,7 +421,10 @@ export class Fighter {
     let b: MatterJS.BodyType;
     if (this.isBoss) {
       b = makeAlignedPoly(8, 68, Math.PI / 8);
-      bodyApi.setMass(b, 13);
+      // Recalibrated onto the archetype mass scale (was 13 on the old ~3.2x
+      // heavier roster scale); keeps the boss ~3.7x a HEAVY fighter.
+      bodyApi.setMass(b, 4.02);
+      b.slop = SLOP_PX;
       this.scene.matter.world.add(b);
       return b;
     }
@@ -559,6 +598,9 @@ export class Fighter {
       b,
       this.spec.mass * (this.isMinion ? 0.65 : 1)
     );
+    // Compound parents do not inherit `slop` from their parts, so set it on the
+    // assembled body too.
+    b.slop = SLOP_PX;
     this.scene.matter.world.add(b);
     return b;
   }
@@ -997,6 +1039,27 @@ export class Fighter {
 
     this.stunMs = Math.max(0, this.stunMs - dt);
     this.hitReactionTimerMs = Math.max(0, this.hitReactionTimerMs - dt);
+
+    // ── Tech input buffer ────────────────────────────────────────────────────
+    // The shield/parry button doubles as the tech button (the conventional
+    // platform-fighter mapping), so no new keybinding is introduced and nothing
+    // can conflict with the existing `S`-is-crouch-only routing.
+    //
+    // Stamped here, unconditionally and *before* the frozen/slip/stun branching
+    // further down, because a tech has to be registerable while the fighter is
+    // still in hitstun: that is the only state in which a wall slam can occur
+    // (`stunMs > 40`), and the shield code path lives in the `else` of that
+    // branch chain, so buffering it there would make teching unreachable.
+    //
+    // Uses the raw press edge, so the buffer still fills when the shield itself is
+    // broken or on cooldown — being guard-broken should not also cost you the
+    // ability to tech the resulting launch.
+    if (input.shieldPressed) this.techInputAgeMs = 0;
+    if (this.techInputAgeMs !== null) {
+      this.techInputAgeMs += dt;
+      // Expire it, so a stale press can never tech a much later slam.
+      if (this.techInputAgeMs > TECH_WINDOW_MS) this.techInputAgeMs = null;
+    }
     this.knockAfterimageTimerMs = Math.max(0, this.knockAfterimageTimerMs - dt);
     this.slipSpinMs = Math.max(0, this.slipSpinMs - dt);
     const wasFrozen = this.frozenMs > 0;
@@ -1979,7 +2042,8 @@ export class Fighter {
         : 1.0;
     const extraMult =
       overdriveMult * cryoSlapMult * armorMult * skyAssassinMult;
-    const effectiveMass = this.isBoss ? 10.0 : this.spec.mass;
+    // Boss damage mass on the recalibrated scale (was 10.0 on the old scale).
+    const effectiveMass = this.isBoss ? 3.09 : this.spec.mass;
     const hpRatioAfterHit = Phaser.Math.Clamp(this.hp / this.maxHp, 0, 1);
 
     if (this.frozenMs > 0 && finalDamage >= 26) {
@@ -1988,32 +2052,50 @@ export class Fighter {
       this.juice.impactBurst(this.x, this.y, 0x74f2ff, 12);
     }
 
-    const kb = computeGroundedKnockback(
+    // Balanced weight-scaled launch impulse:
+    //   (base + base * scaling * missingHp) / (targetMass * 0.65 + 0.35)
+    // so HEAVY fighters shrug off light jabs without becoming un-launchable at
+    // low HP, and light SPEED/BOUNCE fighters get knocked away cleanly.
+    //
+    // The soft-knee compression is applied to the RAW weapon magnitude exactly as
+    // the previous solver did — it is one of the "capped safely" stability clamps
+    // that stops an extreme authored knockback from crossing the arena in one hit.
+    const rawDirMag = Math.hypot(opts.knockX, opts.knockY);
+    const kneedMag = rawDirMag > 26 ? 26 + (rawDirMag - 26) * 0.58 : rawDirMag;
+    const kneeRatio = rawDirMag > 0.001 ? kneedMag / rawDirMag : 1;
+    const kbSolved = computeWeightScaledKnockback({
+      weaponBaseKnockback: rawDirMag * kneeRatio,
+      weaponKnockbackScaling:
+        rawDirMag * kneeRatio * tuning.damageKnockbackScaling,
+      missingHpRatio: Phaser.Math.Clamp(1 - hpRatioAfterHit, 0, 1),
+      targetMass: effectiveMass,
+      extraMultiplier: extraMult,
+    });
+    const launchVec = knockbackVector(
+      kbSolved.magnitude * tuning.knockbackGlobalScale,
       opts.knockX,
-      opts.knockY,
-      effectiveMass,
-      hpRatioAfterHit,
-      extraMult
+      opts.knockY
     );
-    let rawVx = kb.vx;
-    let rawVy = kb.vy;
+    let rawVx = launchVec.x;
+    let rawVy = launchVec.y;
 
-    // True Survival Directional Influence (DI) — up to ±16° perpendicular trajectory bend!
+    // Survival Directional Influence (DI): up to ±18° of perpendicular trajectory
+    // bend, with authority fading across 420–660 px/s so DI rewards skilled
+    // survival and upper-corner escape without overriding a massive smash hit.
+    // The launch vector is in Matter step units; DI reasons in px/s.
     const rawMag = Math.hypot(rawVx, rawVy);
     const diLen = Math.hypot(this.lastMoveX, this.lastMoveY);
-    if (rawMag > 7.5 && diLen > 0.35 && Number.isFinite(rawMag)) {
-      const baseAng = Math.atan2(rawVy, rawVx);
-      const nx = rawVx / rawMag;
-      const ny = rawVy / rawMag;
-      const ix = this.lastMoveX / diLen;
-      const iy = this.lastMoveY / diLen;
-      const cross = nx * iy - ny * ix;
-      if (Math.abs(cross) > 0.22) {
-        const maxDiRad = 0.28;
-        const finalAng = baseAng + cross * maxDiRad;
-        rawVx = Math.cos(finalAng) * rawMag;
-        rawVy = Math.sin(finalAng) * rawMag;
-        this.juice.diStreak(this.x, this.y, finalAng);
+    if (rawMag > 1.5 && diLen > 0.35 && Number.isFinite(rawMag)) {
+      const di = applyDirectionalInfluence(
+        stepToPxPerSec(rawVx),
+        stepToPxPerSec(rawVy),
+        this.lastMoveX / diLen,
+        this.lastMoveY / diLen
+      );
+      if (Math.abs(di.appliedDegrees) > 0.5) {
+        rawVx = pxPerSecToStep(di.x);
+        rawVy = pxPerSecToStep(di.y);
+        this.juice.diStreak(this.x, this.y, Math.atan2(di.y, di.x));
       }
     }
 
@@ -2041,7 +2123,10 @@ export class Fighter {
       const rx = opts.hitPointX - this.x;
       const ry = opts.hitPointY - this.y;
       const crossRJ = (rx * rawVy - ry * rawVx) / (this.isBoss ? 220 : 95);
-      computedTorque = crossRJ * (3.6 / effectiveMass);
+      // Reference mass comes from tuning (was a hard-coded 3.6 on the old mass
+      // scale). Because both the reference and `effectiveMass` were rescaled by
+      // the same 0.309 factor, the resulting spin is unchanged.
+      computedTorque = crossRJ * (tuning.referenceMass / effectiveMass);
     }
     const maxSpin = tuning.maxSpinRadPerStep;
     const rawSpin =
@@ -2053,6 +2138,27 @@ export class Fighter {
       Number.isFinite(rawSpin)
         ? Phaser.Math.Clamp(rawSpin, -maxSpin, maxSpin)
         : 0.12
+    );
+
+    // Hitstun also scales with launch magnitude, not only damage, so a heavy
+    // launch always commits even when the damage number is small (body checks,
+    // slams). Still capped by the shipped `hitStunMaxMs` so no hit can produce an
+    // unbreakable zero-counterplay stunlock.
+    const launchHitstunMs = computeHitstunMs(
+      stepToPxPerSec(Math.hypot(rawVx, rawVy))
+    );
+    this.stunMs = Math.max(
+      this.stunMs,
+      Math.min(launchHitstunMs, tuning.hitStunMaxMs)
+    );
+
+    // Real hitstop: freeze frames proportional to impact energy (damage + impulse),
+    // clamped to 25–95ms. The battle scene freezes only these two combatants; the
+    // camera, hazards, projectiles and everyone else keep simulating.
+    this.onImpactFreeze?.(
+      this,
+      opts.attacker ?? null,
+      computeHitstopMs(finalDamage, stepToPxPerSec(Math.hypot(rawVx, rawVy)))
     );
 
     this.rig.triggerHitFlash();
@@ -2142,12 +2248,12 @@ export class Fighter {
           .setDepth(52);
       }
       this.scene.tweens.killTweensOf(this.hurtFloatTxt);
-      const shortCause =
-        resolvedSourceLabel.length > 14
-          ? resolvedSourceLabel.slice(0, 13).trim()
-          : resolvedSourceLabel;
+      // Crisp world popup: a bare value (`-9`) or value + short combat verb
+      // (`-22 RAMMED!`, `-10 DRILLED!`). Weapon names are never truncated into
+      // this pill — that used to render `-9 • JUMBO SWIRL L`. Full attribution
+      // lives in the HUD `LAST HIT` log, which is fed by `onDamageTaken` below.
       this.hurtFloatTxt
-        .setText(`-${roundedDmg} • ${shortCause}`)
+        .setText(formatDamagePopup(roundedDmg, opts.comicWord))
         .setPosition(this.x, this.y - 68)
         .setAlpha(1)
         .setScale(1.08);
@@ -2183,7 +2289,7 @@ export class Fighter {
         this.juice.comicPopup(
           this.x,
           this.y - 38,
-          `-${roundedDmg} ${opts.comicWord}`,
+          formatDamagePopup(roundedDmg, opts.comicWord),
           finalDamage >= 34 ? '#ff4757' : '#ffd32a',
           finalDamage >= 34 ? 25 : 19
         );
