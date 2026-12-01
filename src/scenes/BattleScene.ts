@@ -47,6 +47,7 @@ import {
   stepToPxPerSec,
 } from '../systems/RigidBodyCore';
 import { computeKoLaunch, crossedBlastZone } from '../systems/KoLaunch';
+import { resolveMeleeClash } from '../systems/WeaponPhysics';
 import {
   shouldAwardGuardReward,
   SHIELD_THREAT_RANGE_EXPLOSION_PX,
@@ -300,6 +301,9 @@ export class BattleScene extends Phaser.Scene {
     // `Fighter.takeHit`, so the combatant pair is frozen by the time this lands;
     // here we extend the beat toward the designer-authored duration, re-clamped
     // into the 25–95ms band so a stray large value can never stall the fight.
+    this.weapons.onBlastThreat = (x: number, y: number, ms: number) => {
+      this.addBlastThreat(x, y, ms);
+    };
     this.weapons.onHitstop = (ms: number) => {
       if (this.roundEnding || this.isPaused) return;
       if (this.hitstopFrozen.size === 0) return;
@@ -406,6 +410,88 @@ export class BattleScene extends Phaser.Scene {
         fB.slot > fA.slot ? 1 : -1
       );
       this.separateFighterPair(fA, fB, pairNormal.x, pairNormal.y);
+
+      // ── Pillar 4: melee clash ───────────────────────────────────────────────
+      // Two rival fighters whose live swing windows overlap in contact CLANG
+      // instead of both attacks trading through each other. Both take a symmetric
+      // momentum-conserving rebound along the contact axis, the exchange freezes
+      // for 55ms, golden sparks pop at the midpoint, and follow-through damage is
+      // cancelled on both sides. The heavier `weaponMass * tipSpeed` swing breaks
+      // the lighter one and leaves it staggered.
+      if (
+        fA.meleeSwingMs > 0 &&
+        fB.meleeSwingMs > 0 &&
+        fA.clashCooldownMs <= 0 &&
+        fB.clashCooldownMs <= 0
+      ) {
+        const clash = resolveMeleeClash({
+          massA: fA.meleeWeaponMass,
+          swingSpeedA: fA.meleeSwingSpeedPxS,
+          massB: fB.meleeWeaponMass,
+          swingSpeedB: fB.meleeSwingSpeedPxS,
+        });
+        if (clash.clash) {
+          const nLen = Math.hypot(pairNormal.x, pairNormal.y) || 1;
+          const cnx = pairNormal.x / nLen;
+          const cny = pairNormal.y / nLen;
+          const pushStep = pxPerSecToStep(clash.clangPush);
+          // Symmetric: A recoils away from B and vice versa.
+          this.matter.body.setVelocity(fA.body, {
+            x: Phaser.Math.Clamp(fA.body.velocity.x - cnx * pushStep, -32, 32),
+            y: Phaser.Math.Clamp(fA.body.velocity.y - cny * pushStep, -32, 32),
+          });
+          this.matter.body.setVelocity(fB.body, {
+            x: Phaser.Math.Clamp(fB.body.velocity.x + cnx * pushStep, -32, 32),
+            y: Phaser.Math.Clamp(fB.body.velocity.y + cny * pushStep, -32, 32),
+          });
+
+          const midX = (fA.x + fB.x) * 0.5;
+          const midY = (fA.y + fB.y) * 0.5;
+          this.juice.impactBurst(midX, midY, clash.sparkTint, 13);
+          this.juice.spawnShockwaveRing({
+            x: midX,
+            y: midY,
+            tint: clash.sparkTint,
+            startScale: 0.22,
+            endScale: 1.35,
+            durationMs: 210,
+            depth: 31,
+          });
+          this.juice.comicPopup(
+            midX,
+            midY - 34,
+            clash.winner === 0 ? 'CLANG!!' : 'BLADE BREAK!!',
+            '#ffd32a',
+            28
+          );
+          this.juice.shake(0.016, 150);
+          sound.playClash();
+          this.beginHitstop(fA, fB, clash.hitstopMs);
+
+          if (clash.cancelFollowThrough) {
+            // Both swings are spent: no follow-through damage from either side.
+            fA.meleeSwingMs = 0;
+            fB.meleeSwingMs = 0;
+          }
+          fA.clashCooldownMs = 280;
+          fB.clashCooldownMs = 280;
+          if (clash.winner !== 0) {
+            const loser = clash.winner === 1 ? fB : fA;
+            const winner = clash.winner === 1 ? fA : fB;
+            loser.stunMs = Math.max(loser.stunMs, 190);
+            loser.attackCooldownMs = Math.max(loser.attackCooldownMs, 240);
+            winner.addOverdrive(6);
+            this.juice.comicPopup(
+              loser.x,
+              loser.y - 52,
+              'OUTMUSCLED!',
+              '#ff9f43',
+              18
+            );
+          }
+          return;
+        }
+      }
 
       if (fA.dashInvulnMs > 0 && fA.dashHitCooldownMs <= 0 && fB.dashInvulnMs <= 0) {
         fA.dashHitCooldownMs = 300;

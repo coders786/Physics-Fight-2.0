@@ -35,6 +35,39 @@ export interface DroppedPickup {
   throwStyle?: 'spin' | 'javelin' | 'tumble';
 }
 
+/**
+ * Rounds light enough for a spinning drill cone to shred (pillar 4).
+ *
+ * Everything else — rockets, mortar shells, grenades, pianos, meteors, buzzsaws,
+ * harpoons — is a heavy or arcing munition that punches straight through the
+ * bore, so the drill answers bullets without answering the whole arsenal.
+ */
+const LIGHT_BALLISTIC_KINDS: ReadonlySet<ProjectileKind> = new Set([
+  'pellet',
+  'vulcan_slug',
+  'smart_dart',
+  'razor_card',
+  'laser',
+  'astral_bolt',
+  'ice_bolt',
+]);
+
+/** One pooled debris chip (pillar 8). */
+export interface DebrisPiece {
+  img: Phaser.GameObjects.Image;
+  x: number;
+  y: number;
+  /** px/s. */
+  vx: number;
+  vy: number;
+  /** rad/s. */
+  omega: number;
+  angle: number;
+  ttlMs: number;
+  restitution: number;
+  kind: DebrisKind;
+}
+
 /** One live TECTONIC TUNNEL DRILL bore (pillar 4). */
 export interface DrillSession {
   slot: number;
@@ -195,10 +228,17 @@ import {
   shouldAwardGuardReward,
 } from './GuardPhysics';
 import {
+  BLAST_SHIELD_REDUCTION,
+  BRASS_CASINGS_PER_SHOT,
   computeBlastImpulse,
+  debrisEvictionIndex,
+  DEBRIS_POOL_CAP,
   ejectBrassCasing,
   spawnDebrisChips,
+  type DebrisKind,
+  type DebrisSpawn,
 } from './BlastPhysics';
+import { SHIELD_HALF_ANGLE_DEG } from './GuardPhysics';
 import { resolvePickupHazard } from './KoLaunch';
 import type { ProjectileKind } from './ProjectileAttribution';
 export {
@@ -214,6 +254,13 @@ export class WeaponSystem {
   private scene: Phaser.Scene;
   private juice: JuiceManager;
   public onHitstop?: (ms: number) => void;
+  /**
+   * Pillar 8/6 handoff: every explosion announces itself so `BattleScene` can
+   * register a live blast threat. The AEGIS auto-guard only rolls toward a
+   * *registered, in-range* threat, which is what stops the phantom
+   * `AEGIS ROLL!` popups that fired with nothing actually incoming.
+   */
+  public onBlastThreat?: (x: number, y: number, ms: number) => void;
 
   public pickups: DroppedPickup[] = [];
   public projectiles: Projectile[] = [];
@@ -227,6 +274,17 @@ export class WeaponSystem {
    * and a contact-shred tick every 90ms escalating into a finisher ram.
    */
   public activeDrills: DrillSession[] = [];
+  /**
+   * Pooled dynamic debris (pillar 8): brass casings, metal and wood chips.
+   *
+   * These are integrated by hand rather than as Matter bodies on purpose. A real
+   * dynamic body per chip would shove fighters and eat solver time, and a sensor
+   * body gets no collision response at all so it falls straight through the
+   * floor. Manual integration keeps the deterministic descriptors from
+   * `BlastPhysics` (fixed ejection speed, spin, restitution, lifetime) while
+   * staying physically inert — debris can never change the outcome of a fight.
+   */
+  public debris: DebrisPiece[] = [];
   /**
    * Set when a pickup is consumed by a hazard, so `BattleScene` can immediately
    * cycle a fresh sky drop elsewhere instead of waiting out the 10.5s timer.
@@ -741,6 +799,42 @@ export class WeaponSystem {
     );
 
     if (recoil) {
+      // Firearms eject a spent casing; melee and boost-jump tools do not. Driven
+      // from the recoil classification so there is exactly one hook rather than
+      // one per weapon branch.
+      if (
+        recoil.cls === 'micro' ||
+        recoil.cls === 'boost' ||
+        recoil.cls === 'sustained'
+      ) {
+        const casings: DebrisSpawn[] = [];
+        for (let c = 0; c < BRASS_CASINGS_PER_SHOT; c++) {
+          casings.push(
+            ejectBrassCasing({
+              // Casings throw to the side opposite the aim, perpendicular to it.
+              sideX: -ny >= 0 ? 1 : -1,
+              shooterVyPxS: stepToPxPerSec(fighter.body.velocity.y),
+              spinSign: nx >= 0 ? 1 : -1,
+            })
+          );
+        }
+        this.spawnDebris(
+          fighter.x - nx * 8,
+          fighter.y - 6,
+          casings
+        );
+      }
+      // Pillar 4: stamp the live melee swing window so two rival swings meeting
+      // in contact can resolve a clash. Tip speed falls off with the square root
+      // of weapon mass (a heavier weapon is slower to swing), so the momentum
+      // product `mass * tipSpeed` grows as `sqrt(mass)` — which is exactly why a
+      // heavy axe cleanly breaks a light card fan instead of trading evenly.
+      if (recoil.cls === 'melee') {
+        const wMass = weaponThrowMass(fighter.weaponId ?? wid);
+        fighter.meleeSwingMs = 165;
+        fighter.meleeWeaponMass = wMass;
+        fighter.meleeSwingSpeedPxS = 780 / Math.sqrt(Math.max(0.15, wMass));
+      }
       // Momentum-conserving delta-v on the shooter.
       this.scene.matter.body.setVelocity(fighter.body, {
         x: safeClamp(
@@ -3038,6 +3132,17 @@ export class WeaponSystem {
       depth: 32,
     });
 
+    // Announce the blast so shields can react to it (pillar 6/8).
+    this.onBlastThreat?.(cx, cy, isSolarSupernova ? 340 : 220);
+
+    // Pooled metal chips torn off the blast centre (pillar 8). Deterministic
+    // descriptors, admitted through the 48-piece pool cap.
+    this.spawnDebris(
+      cx,
+      cy,
+      spawnDebrisChips('metal', isSolarSupernova ? 10 : 6, isSolarSupernova ? 460 : 330)
+    );
+
     arena.damageAtRadius(cx, cy, radius, damage);
     arena.applySurfaceZone(
       cx,
@@ -3049,18 +3154,32 @@ export class WeaponSystem {
     arena.parallaxRig?.pulseGlare(isSolarSupernova ? 1.0 : 0.75);
 
     // Shockwave blast impulse also hurls loose weapon pickups across the stage!
+    // Pillar 8: the SAME solver as fighters, so a piano (mass 6.0) barely shifts
+    // while a shuriken (0.5) sails across the arena. Previously every pickup took
+    // an identical mass-independent shove.
+    const blastR = radius + (isSolarSupernova ? 130 : 65);
+    const blastStrengthPxS = (isSolarSupernova ? 32 : 26) * 60;
     for (const pk of this.pickups) {
       if (!pk || pk.removed) continue;
-      const dx = pk.body.position.x - cx;
-      const dy = pk.body.position.y - cy;
-      const d = Math.hypot(dx, dy);
-      if (d > 1 && d <= radius + 40) {
-        const push = (1 - d / (radius + 50)) * 16;
-        this.scene.matter.body.setVelocity(pk.body, {
-          x: safeClamp(pk.body.velocity.x + (dx / d) * push, -22, 22),
-          y: safeClamp(pk.body.velocity.y + (dy / d) * push - 5, -22, 22),
-        });
-      }
+      const pkImp = computeBlastImpulse({
+        blastX: cx,
+        blastY: cy,
+        blastRadius: blastR,
+        strengthPxS: blastStrengthPxS,
+        target: {
+          x: pk.body.position.x,
+          y: pk.body.position.y,
+          mass: pk.throwMass ?? weaponThrowMass(pk.weaponId),
+          kind: 'droppedWeapon',
+          grounded: Boolean(pk.settled),
+        },
+        referenceMass: getPhysicsTuning().referenceMass,
+      });
+      if (!pkImp.affected) continue;
+      this.scene.matter.body.setVelocity(pk.body, {
+        x: safeClamp(pk.body.velocity.x + pxPerSecToStep(pkImp.vx), -22, 22),
+        y: safeClamp(pk.body.velocity.y + pxPerSecToStep(pkImp.vy), -22, 22),
+      });
     }
 
     for (const f of [...allFighters]) {
@@ -3070,11 +3189,40 @@ export class WeaponSystem {
       if (isSolarSupernova && isSelfBlast) continue;
       if (f.intersectsCircleGeometric(cx, cy, radius)) {
         const dist = Math.hypot(f.x - cx, f.y - cy);
-        let falloff = Math.max(
-          isSolarSupernova ? 0.72 : 0.45,
-          1 - dist / (radius + (isSolarSupernova ? 130 : 65))
-        );
+        // ── Pillar 8: one deterministic radial solver for every blast ──────────
+        // Falloff was a linear ramp with a hard 0.45 floor, so damage arrived
+        // near-flat across the whole radius and a graze hurt nearly as much as a
+        // direct hit. It is now `(1 - d/R)^1.35`, which grades properly. Grounded
+        // targets take the -0.25 lift bias (the visible "pop"); airborne ones take
+        // the pure radial direction so a mid-air blast doesn't mysteriously lift
+        // them further; a dead-centre hit pushes straight up instead of resolving
+        // to a zero vector.
+        const toBlastLen = Math.hypot(cx - f.x, cy - f.y) || 1;
+        const aimLen = Math.hypot(f.aimX, f.aimY) || 1;
+        const facingDot =
+          ((cx - f.x) * f.aimX + (cy - f.y) * f.aimY) / (toBlastLen * aimLen);
+        // A raised shield actually facing the blast centre eats 65% of it.
+        const shieldTowardBlast =
+          f.shieldActive &&
+          facingDot >= Math.cos((SHIELD_HALF_ANGLE_DEG * Math.PI) / 180);
+        const blast = computeBlastImpulse({
+          blastX: cx,
+          blastY: cy,
+          blastRadius: blastR,
+          strengthPxS: blastStrengthPxS,
+          target: {
+            x: f.x,
+            y: f.y,
+            mass: f.spec.mass,
+            kind: 'fighter',
+            grounded: f.isGrounded(),
+            shieldTowardBlast,
+          },
+          referenceMass: getPhysicsTuning().referenceMass,
+        });
+        let falloff = blast.falloff;
         // Line-of-sight solid-wall occlusion (#096: 0.25x muffled splash behind thick cover, except Solar Supernova!)
+        let occluded = false;
         if (!isSolarSupernova && dist > 52 && arena.isSolidAt) {
           const mx1 = cx + (f.x - cx) * 0.45;
           const my1 = cy + (f.y - cy) * 0.45;
@@ -3082,24 +3230,38 @@ export class WeaponSystem {
           const my2 = cy + (f.y - cy) * 0.7;
           if (arena.isSolidAt(mx1, my1) && arena.isSolidAt(mx2, my2)) {
             falloff *= 0.25;
+            occluded = true;
           }
         }
-        const ang = Math.atan2(f.y - cy, f.x - cx);
+        const shieldMult = shieldTowardBlast ? 1 - BLAST_SHIELD_REDUCTION : 1;
         const knockPower = isSolarSupernova ? 32 : 26;
         const died = f.takeHit({
-          damage: damage * falloff,
-          knockX: safeClamp(Math.cos(ang) * knockPower * falloff, -34, 34),
-          knockY: safeClamp(Math.sin(ang) * (knockPower - 3) * falloff - 7, -34, 34),
+          damage: damage * falloff * shieldMult,
+          // Direction and grading come from the solver; the magnitude stays in the
+          // authored step scale so `takeHit`'s own weight scaling is not applied
+          // twice (the solver's mass divisor is deliberately bypassed here).
+          knockX: safeClamp(
+            blast.dirX * knockPower * falloff * shieldMult,
+            -34,
+            34
+          ),
+          knockY: safeClamp(
+            blast.dirY * knockPower * falloff * shieldMult,
+            -34,
+            34
+          ),
           attacker: owner,
           bypassShield: true,
           shieldDamageMult: isSolarSupernova ? 2.4 : 1.5,
           comicWord: isSolarSupernova
             ? 'SUPERNOVA!!'
-            : falloff < 0.25
+            : occluded
               ? 'COVER -75%!'
-              : isSelfBlast
-                ? 'SELF BLAST!'
-                : 'BLASTED!!',
+              : shieldTowardBlast
+                ? 'BLAST BLOCKED!'
+                : isSelfBlast
+                  ? 'SELF BLAST!'
+                  : 'BLASTED!!',
           sourceLabel:
             customSourceLabel ??
             (isSelfBlast
@@ -3122,6 +3284,101 @@ export class WeaponSystem {
             isSolarSupernova ? 'VAPORIZED BY THE SUN!!' : 'OBLITERATED!!'
           );
         }
+      }
+    }
+  }
+
+  /**
+   * Admit debris descriptors into the pool, recycling the oldest chip once the
+   * 48-piece cap is reached so heavy combat stays physically alive without
+   * dropping frames.
+   */
+  private spawnDebris(
+    x: number,
+    y: number,
+    spawns: DebrisSpawn[]
+  ): void {
+    for (const sp of spawns) {
+      const evict = debrisEvictionIndex(this.debris.length, DEBRIS_POOL_CAP);
+      if (evict >= 0) this.retireDebris(evict);
+
+      const key =
+        sp.kind === 'brass'
+          ? 'fx_brass_casing'
+          : sp.kind === 'spark'
+            ? 'p_spark'
+            : 'p_shard';
+      if (!this.scene.textures.exists(key)) continue;
+      const tint =
+        sp.kind === 'wood' ? 0xb5793a : sp.kind === 'spark' ? 0xffd32a : 0xffffff;
+      const img = this.scene.add
+        .image(x, y, key)
+        .setScale((sp.sizePx / 12) * HD_SCALE)
+        .setTint(tint)
+        .setDepth(21);
+      this.debris.push({
+        img,
+        x,
+        y,
+        vx: sp.vx,
+        vy: sp.vy,
+        omega: sp.omega,
+        angle: 0,
+        ttlMs: sp.lifetimeMs,
+        restitution: sp.restitution,
+        kind: sp.kind,
+      });
+    }
+  }
+
+  private retireDebris(index: number): void {
+    const piece = this.debris[index];
+    if (!piece) return;
+    piece.img.destroy();
+    this.debris.splice(index, 1);
+  }
+
+  /** Integrate debris: gravity, spin, and an energy-losing floor bounce. */
+  private updateDebris(safeDt: number, arena: BuiltArena): void {
+    if (this.debris.length === 0) return;
+    const dtSec = safeDt / 1000;
+    // Matches the fighter arc: a ~520 px/s jump apexes in roughly 0.4s.
+    const GRAVITY_PX_S2 = 1400;
+
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const d = this.debris[i];
+      if (!d) {
+        this.debris.splice(i, 1);
+        continue;
+      }
+      d.ttlMs -= safeDt;
+      if (d.ttlMs <= 0) {
+        this.retireDebris(i);
+        continue;
+      }
+
+      d.vy += GRAVITY_PX_S2 * dtSec;
+      d.x += d.vx * dtSec;
+      d.y += d.vy * dtSec;
+      d.angle += d.omega * dtSec;
+
+      // Floor bounce loses energy per the descriptor's restitution, so chips
+      // skitter and settle instead of bouncing forever.
+      const support = arena.querySupportAt(d.x, d.y + 2);
+      if (support.hit && d.vy > 0) {
+        d.y = support.hit ? d.y - 1 : d.y;
+        d.vy = -d.vy * d.restitution;
+        d.vx *= 0.72;
+        d.omega *= 0.6;
+        if (Math.abs(d.vy) < 40) d.vy = 0;
+      }
+
+      d.img.setPosition(d.x, d.y);
+      d.img.setRotation(d.angle);
+      // Fade out over the last third of the lifetime.
+      const fadeStart = d.kind === 'brass' ? 500 : 300;
+      if (d.ttlMs < fadeStart) {
+        d.img.setAlpha(Math.max(0, d.ttlMs / fadeStart));
       }
     }
   }
@@ -3496,6 +3753,7 @@ export class WeaponSystem {
     // Continuous drill bores (pillar 4) resolve before projectiles so a spinning
     // tip can deflect a round on the same tick it is fired into.
     this.updateDrillSessions(safeDt, fighters, arena, onEliminateCheck);
+    this.updateDebris(safeDt, arena);
 
     // -----------------------------------------------------------------------
     // 0a. Magnetized Fighter Junkyard Attractor!
@@ -3932,6 +4190,55 @@ export class WeaponSystem {
       p.ageMs += safeDt;
       p.portalCooldownMs = Math.max(0, p.portalCooldownMs - safeDt);
       p.trailTickMs -= safeDt;
+
+      // ── Pillar 4: the spinning drill cone shreds incoming light ballistics ───
+      // A live bore deflects rounds arriving inside its front ±35° cone, at a
+      // small torque cost per deflect. Heavy arcing munitions (rockets, mortars,
+      // grenades, pianos, meteors) are explicitly NOT deflectable — they punch
+      // straight through, so the drill is a bullet answer and not an answer to
+      // everything.
+      if (this.activeDrills.length > 0) {
+        for (const d of this.activeDrills) {
+          const df = fighters.find((x) => x.slot === d.slot);
+          if (!df || !df.alive) continue;
+          if (df.team === p.owner.team) continue;
+          const tipX = df.x + d.aimX * 56;
+          const tipY = df.y + d.aimY * 56;
+          if (Math.hypot(p.x - tipX, p.y - tipY) > 62) continue;
+          const defl = drillDeflectsProjectile({
+            aimX: d.aimX,
+            aimY: d.aimY,
+            projVx: p.vx,
+            projVy: p.vy,
+            isLightBallistic: LIGHT_BALLISTIC_KINDS.has(p.kind),
+            torque: df.weaponCharge,
+          });
+          if (!defl.deflect) continue;
+          df.weaponCharge = Math.max(0, df.weaponCharge - defl.torqueCost);
+          // Shred the round: send it back along the mirror of the cone axis.
+          const refl = reflectProjectile({
+            vx: p.vx,
+            vy: p.vy,
+            normalX: d.aimX,
+            normalY: d.aimY,
+            biasTowardAttacker: true,
+            attackerX: p.owner.x,
+            attackerY: p.owner.y,
+            reflectX: p.x,
+            reflectY: p.y,
+          });
+          p.owner = df;
+          p.vx = safeClamp(refl.vx, -36, 36);
+          p.vy = safeClamp(refl.vy, -36, 36);
+          p.damage = Math.max(1, Math.round(p.damage * 0.6));
+          p.ageMs = 0;
+          p.hitSlots = [];
+          this.juice.impactBurst(p.x, p.y, 0xfeca57, 7);
+          this.juice.comicPopup(p.x, p.y - 20, 'SHRED!', '#feca57', 17);
+          sound.playClash();
+          break;
+        }
+      }
 
       // Magnetized fighters bend enemy bullets toward themselves!
       for (const mf of fighters) {
@@ -5512,6 +5819,12 @@ export class WeaponSystem {
 
     this.projectiles.forEach((p) => this.destroyProjectileVisuals(p));
     this.projectiles = [];
+
+    // Pooled debris and live drill bores must not survive a round reset, or the
+    // next round starts with orphaned chips and a phantom spinning tip.
+    for (let i = this.debris.length - 1; i >= 0; i--) this.retireDebris(i);
+    this.debris = [];
+    this.activeDrills = [];
 
     this.pianos.forEach((p) => {
       this.scene.matter?.world?.remove(p.body);

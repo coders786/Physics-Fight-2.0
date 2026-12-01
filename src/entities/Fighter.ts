@@ -44,9 +44,14 @@ import {
   type ShieldThreat,
 } from '../systems/GuardPhysics';
 import {
+  advanceCoyote,
+  advanceJumpBuffer,
   computeWallKickImpulse,
   isWallKickEligible,
+  shouldEmitSkidSparks,
+  surfaceFrictionFor,
   WALL_KICK_COOLDOWN_MS,
+  type SurfaceMaterial,
 } from '../systems/GroundPhysics';
 import { formatDamagePopup } from '../systems/UiText';
 import {
@@ -136,6 +141,20 @@ export class Fighter {
   private koPrevVy = 0;
   /** Guard-broken stagger from being perfectly parried: `canAttack = false`. */
   public guardBrokenMs = 0;
+  /**
+   * Remaining live window of the current melee swing (pillar 4). Two rival
+   * fighters whose swing windows overlap in contact resolve a `CLANG!!` clash
+   * instead of both attacks silently trading through each other.
+   */
+  public meleeSwingMs = 0;
+  /** Weapon-tip swing speed in px/s, the momentum term for a clash. */
+  public meleeSwingSpeedPxS = 0;
+  /** Mass of the swung weapon, the other momentum term. */
+  public meleeWeaponMass = 1;
+  /** One clash per pair of swings, so a single exchange can't rattle repeatedly. */
+  public clashCooldownMs = 0;
+  /** Throttles skid-spark emission while braking across a low-grip surface. */
+  private skidSparkCooldownMs = 0;
   /** Ms since the shield was raised, driving the 130ms perfect-parry window. */
   public shieldRaisedMs = 0;
   public wallSlideNormalX = 0;
@@ -1183,6 +1202,8 @@ export class Fighter {
     this.portalCooldownMs = Math.max(0, this.portalCooldownMs - dt);
     this.wallSlamCooldownMs = Math.max(0, this.wallSlamCooldownMs - dt);
     this.guardBrokenMs = Math.max(0, this.guardBrokenMs - dt);
+    this.meleeSwingMs = Math.max(0, this.meleeSwingMs - dt);
+    this.clashCooldownMs = Math.max(0, this.clashCooldownMs - dt);
     this.wallKickCooldownMs = Math.max(0, this.wallKickCooldownMs - dt);
     this.wallKickTimerMs = Math.min(
       Number.MAX_SAFE_INTEGER,
@@ -1233,11 +1254,14 @@ export class Fighter {
       this.displayHp = this.hp;
     }
 
-    if (input.jumpPressed) {
-      this.jumpBufferMs = 155;
-    } else {
-      this.jumpBufferMs = Math.max(0, this.jumpBufferMs - dt);
-    }
+    // Pillar 7: 110ms jump buffer (was a hardcoded 155ms). A shorter buffer
+    // keeps the "press just before landing" forgiveness while stopping a stale
+    // press from firing a jump long after the player meant it.
+    this.jumpBufferMs = advanceJumpBuffer(
+      this.jumpBufferMs,
+      input.jumpPressed,
+      dt
+    );
 
     this.waterSplashCooldownMs = Math.max(0, this.waterSplashCooldownMs - dt);
     this.wallDustTimerMs = Math.max(0, this.wallDustTimerMs - dt);
@@ -1289,12 +1313,15 @@ export class Fighter {
         this.meteorSlamming = false;
         opts.onMeteorLand?.(this);
       }
-      this.coyoteMs = 165;
+      // Pillar 7: 95ms coyote window (was a hardcoded 165ms), which is tight
+      // enough to feel like a genuine "walked off the ledge" save rather than a
+      // free double jump.
+      this.coyoteMs = advanceCoyote(this.coyoteMs, true, dt);
       this.jumpCount = 0;
       this.variableJumpActive = false;
     } else {
       this.peakFallVy = Math.max(this.peakFallVy, this.body.velocity.y);
-      this.coyoteMs = Math.max(0, this.coyoteMs - dt);
+      this.coyoteMs = advanceCoyote(this.coyoteMs, false, dt);
       // Variable Short-Hop: releasing jump key early while ascending trims upward velocity!
       if (
         this.variableJumpActive &&
@@ -1564,12 +1591,23 @@ export class Fighter {
         // Surface-relative horizontal acceleration + slope gravity + airborne momentum conservation!
         const dtStep = Math.min(3, Math.max(0.2, dt / 16.667));
         const syrupMult = this.syrupSlowMs > 0 ? 0.68 : 1.0;
+        // ── Pillar 7: material-dependent ground friction ──────────────────────
+        // Ice was the only surface with any traction model, and it was a single
+        // hardcoded pair of literals. `surfaceFrictionFor` now supplies a real
+        // Coulomb-ish coefficient plus a matching acceleration multiplier, so a
+        // frozen sheet both slides further AND accelerates more sluggishly,
+        // while the default deck keeps its exact authored feel (accelMult 1.0).
+        // `rubber` and `grate` are resolved here too and are ready for any arena
+        // that reports them; today's `SurfaceHazardKind` only distinguishes ice.
+        const surfaceMat: SurfaceMaterial = this.onIceSurface ? 'ice' : 'deck';
+        const surfaceFric = surfaceFrictionFor(surfaceMat);
         const moveMax =
           (this.isBoss ? 6.2 : this.spec.speed) *
           (this.isMinion ? 0.85 : 1) *
           rageSpeedMult *
           syrupMult *
-          (this.inWater ? 0.72 : 1.0);
+          (this.inWater ? 0.72 : 1.0) *
+          (grounded ? surfaceFric.accelMult : 1.0);
         const surfVx = grounded ? groundInfo.supportVx : 0;
         const slopePush = grounded
           ? Math.sin(groundInfo.slopeAngle) * 0.54 * dtStep
@@ -1605,12 +1643,38 @@ export class Fighter {
         } else if (grounded) {
           // Brake relative to the moving/rocking platform surface (or SKATE if standing on Frozen Ice Sheet!)
           const relVx = curVx - surfVx;
-          const brakeDecay = this.onIceSurface ? 0.985 : 0.8;
+          // Per-tick velocity retention derived from the friction coefficient:
+          // the deck's mu 0.85 reproduces the authored 0.80 retention exactly,
+          // and ice's mu 0.16 lands at ~0.96 (a long, readable slide).
+          const brakeDecay = Phaser.Math.Clamp(
+            1 - surfaceFric.mu * 0.235,
+            0.5,
+            0.99
+          );
           const nextVx = surfVx + relVx * brakeDecay + slopePush;
           this.scene.matter.body.setVelocity(this.body, {
             x: nextVx,
             y: this.body.velocity.y,
           });
+
+          // Skid sparks when braking hard across a low-grip surface.
+          this.skidSparkCooldownMs = Math.max(0, this.skidSparkCooldownMs - dt);
+          if (
+            this.skidSparkCooldownMs <= 0 &&
+            shouldEmitSkidSparks(
+              surfaceFric,
+              stepToPxPerSec(Math.abs(relVx)),
+              true
+            )
+          ) {
+            this.skidSparkCooldownMs = 90;
+            this.juice.impactBurst(
+              this.x - Math.sign(relVx) * 12,
+              this.y + 20,
+              surfaceMat === 'ice' ? 0x74f2ff : 0xffd32a,
+              4
+            );
+          }
         }
 
         // Tactile Wall-Slide Friction when pressing against a vertical wall while falling!
