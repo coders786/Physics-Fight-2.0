@@ -39,12 +39,23 @@ import {
 } from '../systems/CombatFeel';
 import {
   computeCcdSubsteps,
+  pxPerSecToStep,
   resolveDegenerateNormal,
   resolvePositionDampen,
   SLOP_PX,
   solvePositionalSeparation,
   stepToPxPerSec,
 } from '../systems/RigidBodyCore';
+import { computeKoLaunch, crossedBlastZone } from '../systems/KoLaunch';
+import {
+  shouldAwardGuardReward,
+  SHIELD_THREAT_RANGE_EXPLOSION_PX,
+  type ShieldThreat,
+} from '../systems/GuardPhysics';
+import {
+  clampOmega,
+  clampToTerminalVelocity,
+} from '../systems/PhysicsTuning';
 
 /**
  * Order-independent key for a fighter pair, so a per-pair cooldown is shared by
@@ -112,6 +123,12 @@ export class BattleScene extends Phaser.Scene {
    * restored after every physics substep so the pair holds perfectly still while
    * the rest of the world keeps simulating.
    */
+  /**
+   * Short-lived explosion threat points, so a blast can legitimately trigger a
+   * guard reward for its whole visible duration instead of only on frame 1.
+   */
+  private activeBlastThreats: { x: number; y: number; remainingMs: number }[] = [];
+
   private hitstopState = new Map<
     Fighter,
     { x: number; y: number; angle: number; vx: number; vy: number; omega: number }
@@ -128,6 +145,14 @@ export class BattleScene extends Phaser.Scene {
     this.hitstopFrozen.clear();
     this.hitstopState.clear();
     this.bumperPairLastClashAt.clear();
+    this.activeBlastThreats.length = 0;
+  }
+
+  /** Register an explosion as a guard-reward-eligible threat for `ms`. */
+  public addBlastThreat(x: number, y: number, ms = 220): void {
+    // Bounded, and oldest-first eviction keeps this allocation-free in practice.
+    if (this.activeBlastThreats.length >= 12) this.activeBlastThreats.shift();
+    this.activeBlastThreats.push({ x, y, remainingMs: ms });
   }
 
   /**
@@ -1184,12 +1209,29 @@ export class BattleScene extends Phaser.Scene {
 
     const koX = victim.x;
     const koY = victim.y;
-    victim.eliminate(word);
 
     if (victim.isMinion) {
+      // Swarm units pop immediately; a ragdoll flight per minion would be noise.
+      victim.eliminate(word);
       sound.playBonk();
       return;
     }
+
+    // ── Pillar 9: real `LAUNCHED!! K.O.!!` trajectory ─────────────────────────
+    // The killing blow has already written its impulse into the body, so that
+    // momentum IS the launch vector. `computeKoLaunch` guarantees a readable
+    // minimum (680 px/s, biased upward) when the lethal hit was too soft to
+    // launch, and picks the ragdoll spin deterministically from the slot. The
+    // clean K.O. burst is deferred until the flight resolves.
+    const launch = computeKoLaunch({
+      hitVecX: victim.body.velocity.x,
+      hitVecY: victim.body.velocity.y,
+      incomingSpeedPxS: stepToPxPerSec(
+        Math.hypot(victim.body.velocity.x, victim.body.velocity.y)
+      ),
+      slot: victim.slot,
+    });
+    victim.startKoLaunch(launch, word);
 
     sound.playHeavyHit();
     this.juice.shake(0.02, 230);
@@ -1543,6 +1585,116 @@ export class BattleScene extends Phaser.Scene {
    * allocation-free: this runs on every fixed tick at 90Hz, so `Composite
    * .allBodies` (which builds a fresh array) is not an option here.
    */
+  /**
+   * Pillar 10 guardrail: clamp every fighter inside the terminal-velocity and
+   * angular-speed ceilings, once per fixed tick.
+   *
+   * This exists because the ceiling cannot be enforced at each call site: the
+   * loosest direct `setVelocity` clamps in this file are ±32 Matter steps
+   * (= 1,920 px/s), which is *above* the 1,650 px/s combat cap, and recoil, yeet,
+   * blast and parry impulses all stack on top of whatever velocity a fighter
+   * already had. A single post-write pass bounds the result regardless of which
+   * system produced it, so no body can ever glitch out of the simulation.
+   *
+   * The K.O. launch phase is exempted to the higher 2,200 px/s ceiling so the
+   * ragdoll can genuinely fly the arena.
+   */
+  private enforceTerminalVelocity(): void {
+    for (const f of this.fighters) {
+      if (!f.alive) continue;
+      const ko = f.koLaunch.phase === 'launching';
+      const v = clampToTerminalVelocity(
+        stepToPxPerSec(f.body.velocity.x),
+        stepToPxPerSec(f.body.velocity.y),
+        ko
+      );
+      if (v.clamped) {
+        this.matter.body.setVelocity(f.body, {
+          x: pxPerSecToStep(v.vx),
+          y: pxPerSecToStep(v.vy),
+        });
+      }
+      // Angular clamp is in rad/s; Matter's angularVelocity is rad per base tick.
+      const omegaRadS = stepToPxPerSec(f.body.angularVelocity);
+      const clampedOmega = clampOmega(omegaRadS);
+      if (clampedOmega !== omegaRadS) {
+        this.matter.body.setAngularVelocity(
+          f.body,
+          pxPerSecToStep(clampedOmega)
+        );
+      }
+    }
+  }
+
+  /**
+   * Nearest active threat that could legitimately intersect `f`'s shield arc, or
+   * `null` when nothing is there.
+   *
+   * Feeds `GuardPhysics.shouldAwardGuardReward`, which is the whole fix for the
+   * reported phantom `AEGIS ROLL!` in empty air: guard rewards were previously
+   * granted on shield-drop + dash alone, with no threat test whatsoever. Now
+   * every reward requires an actual projectile, kinetic thrown weapon, explosion
+   * or incoming enemy body within reach.
+   */
+  private queryShieldThreat(f: Fighter): ShieldThreat | null {
+    let best: ShieldThreat | null = null;
+    let bestDist = Infinity;
+
+    const consider = (
+      kind: ShieldThreat['kind'],
+      x: number,
+      y: number,
+      active: boolean
+    ): void => {
+      if (!active) return;
+      const d = Math.hypot(x - f.x, y - f.y);
+      const range =
+        kind === 'explosion'
+          ? SHIELD_THREAT_RANGE_EXPLOSION_PX
+          : Math.max(190, f.isBoss ? 260 : 190);
+      if (d > range || d >= bestDist) return;
+      bestDist = d;
+      best = { kind, x, y, active: true };
+    };
+
+    // Enemy projectiles in flight.
+    for (const p of this.weapons.projectiles) {
+      if (p.owner === f || p.owner.team === f.team) continue;
+      consider('projectile', p.x, p.y, p.ageMs <= p.maxAgeMs);
+    }
+
+    // Kinetic thrown weapons still armed (above the arming speed threshold).
+    for (const pk of this.weapons.pickups) {
+      if (!pk || pk.removed || pk.thrownBySlot === f.slot) continue;
+      const spd = stepToPxPerSec(
+        Math.hypot(pk.body.velocity.x, pk.body.velocity.y)
+      );
+      consider('thrown', pk.body.position.x, pk.body.position.y, spd > 190);
+    }
+
+    // Incoming enemy bodies: a dash/roll ram, or a fighter closing at speed.
+    for (const o of this.fighters) {
+      if (o === f || !o.alive || o.team === f.team) continue;
+      const dx = f.x - o.x;
+      const dy = f.y - o.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 210) continue;
+      const closing =
+        d > 1e-6 &&
+        (stepToPxPerSec(o.body.velocity.x) * (dx / d) +
+          stepToPxPerSec(o.body.velocity.y) * (dy / d)) >
+          120;
+      consider('melee', o.x, o.y, o.dashInvulnMs > 0 || closing);
+    }
+
+    // Active blast markers (explosions register a short-lived threat point).
+    for (const b of this.activeBlastThreats) {
+      consider('explosion', b.x, b.y, b.remainingMs > 0);
+    }
+
+    return best;
+  }
+
   private computeStepSubsteps(stepMs: number): number {
     const deltaScale = stepMs / (1000 / 60);
     let needed = 1;
@@ -1573,13 +1725,20 @@ export class BattleScene extends Phaser.Scene {
     humanInputs: Map<number, PlayerInputState>
   ): void {
     for (const f of this.fighters) {
-      if (f.alive) f.capturePrevPose();
+      // A launched ragdoll is dead but still in flight, so it must keep posing.
+      if (f.alive || f.koLaunching) f.capturePrevPose();
     }
 
     this.arena.update(time, stepMs);
 
     if (!this.roundEnding) {
       this.weaponDropTimerMs -= stepMs;
+      // A pickup consumed by lava/abyss asks for an immediate replacement drop
+      // elsewhere rather than waiting out the full timer (pillar 9).
+      if (this.weapons.weaponRespawnRequested) {
+        this.weapons.weaponRespawnRequested = false;
+        this.weaponDropTimerMs = Math.min(this.weaponDropTimerMs, 900);
+      }
       if (this.weaponDropTimerMs <= 0) {
         this.weaponDropTimerMs = 10500;
         if (this.weapons.pickups.length < 3) {
@@ -1806,6 +1965,7 @@ export class BattleScene extends Phaser.Scene {
         manaRateMult: manaMult,
         windForceX: windX,
         supportQuery: this.arena.querySupportAt,
+        queryShieldThreat: (who) => this.queryShieldThreat(who),
         onAttack: (who) =>
           this.weapons.performAttack(
             who,
@@ -1961,12 +2121,46 @@ export class BattleScene extends Phaser.Scene {
     // bodies (minions at radius × 0.78, weapon pickups) can exceed the budget at
     // those same extreme velocities; when that happens the tick is subdivided so
     // nothing tunnels through a thin platform.
+    for (let i = this.activeBlastThreats.length - 1; i >= 0; i--) {
+      this.activeBlastThreats[i].remainingMs -= stepMs;
+      if (this.activeBlastThreats[i].remainingMs <= 0) {
+        this.activeBlastThreats.splice(i, 1);
+      }
+    }
+
+    // Bound every body inside the pillar-10 guardrails before stepping.
+    this.enforceTerminalVelocity();
+
     const substeps = this.computeStepSubsteps(stepMs);
     if (substeps <= 1) {
       this.matter.world.step(stepMs);
     } else {
       const subMs = stepMs / substeps;
       for (let i = 0; i < substeps; i++) this.matter.world.step(subMs);
+    }
+
+    // ── Pillar 9: advance every `KO_LAUNCHING` ragdoll ───────────────────────
+    // This runs after `world.step` and deliberately outside the fighter loop
+    // (which skips dead bodies) and outside every `roundEnding` gate, because a
+    // KO is exactly what sets `roundEnding` — without this pass the launched body
+    // would hang frozen in mid-air and never be cleaned up.
+    for (const f of this.fighters) {
+      if (!f.koLaunching) continue;
+      // Leaving the playable bounds is the dramatic ring-out exit.
+      if (
+        !f.koLaunch.crossedBlastZone &&
+        crossedBlastZone({
+          x: f.x,
+          y: f.y,
+          minX: this.arena.bounds.minX,
+          maxX: this.arena.bounds.maxX,
+          minY: this.arena.bounds.minY,
+          maxY: this.arena.bounds.maxY,
+        })
+      ) {
+        f.koLaunch.crossedBlastZone = true;
+      }
+      f.updateKoRagdoll(stepMs);
     }
 
     // ── Hitstop: hold the frozen combatants still for the impact beat ─────────

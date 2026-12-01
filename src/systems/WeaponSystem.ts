@@ -22,6 +22,32 @@ export interface DroppedPickup {
   settleTicks?: number;
   /** True once its residual velocity has been zeroed and it is holding still. */
   settled?: boolean;
+  /** Previous tick velocity (Matter steps), for ricochet detection. */
+  prevVx?: number;
+  prevVy?: number;
+  /** True once this thrown weapon has bounced off any surface. */
+  hasBounced?: boolean;
+  /** Ms since the throw, driving the owner-collision grace window. */
+  thrownAtMs?: number;
+  /** Thrown mass, cached so KE damage and spin coupling stay consistent. */
+  throwMass?: number;
+  /** `javelin` throws get aerodynamic alignment torque along velocity. */
+  throwStyle?: 'spin' | 'javelin' | 'tumble';
+}
+
+/** One live TECTONIC TUNNEL DRILL bore (pillar 4). */
+export interface DrillSession {
+  slot: number;
+  /** Frozen aim axis for the whole bore, so the tunnel stays straight. */
+  aimX: number;
+  aimY: number;
+  elapsedMs: number;
+  tickAccumMs: number;
+  /** Contact-shred ticks resolved so far; the 6th is the finisher ram. */
+  ticks: number;
+  durationMs: number;
+  knockback: number;
+  structuralMult: number;
 }
 
 export interface Projectile {
@@ -132,9 +158,48 @@ import { resolveProjectileAttribution } from './ProjectileAttribution';
 import {
   advanceSettleCounter,
   isRestingVelocity,
+  pxPerSecToStep,
   SETTLE_TICKS,
   SLOP_PX,
+  stepToPxPerSec,
 } from './RigidBodyCore';
+import {
+  computeDrillThrust,
+  computeRecoilImpulse,
+  computeSpriteKickback,
+  defaultBallistics,
+  drillDeflectsProjectile,
+  drillShredTick,
+  DRILL_FINISHER_TICKS,
+  DRILL_TICK_INTERVAL_MS,
+  impactAngleFromPlaneDeg,
+  resolveBounce,
+  resolveMeleeClash,
+  shouldRicochet,
+  transferKineticImpulse,
+} from './WeaponPhysics';
+import {
+  computeYeetImpact,
+  computeYeetLaunch,
+  javelinAlignmentTorque,
+  ownerMayBeHit,
+  resolveThrowRicochet,
+  settleDamping,
+  weaponThrowMass,
+  ARMED_KINETIC_PX_S,
+} from './ThrowPhysics';
+import {
+  isPerfectParry,
+  PARRY_WINDOW_MS,
+  reflectProjectile,
+  shouldAwardGuardReward,
+} from './GuardPhysics';
+import {
+  computeBlastImpulse,
+  ejectBrassCasing,
+  spawnDebrisChips,
+} from './BlastPhysics';
+import { resolvePickupHazard } from './KoLaunch';
 import type { ProjectileKind } from './ProjectileAttribution';
 export {
   ALL_PROJECTILE_KINDS,
@@ -152,6 +217,22 @@ export class WeaponSystem {
 
   public pickups: DroppedPickup[] = [];
   public projectiles: Projectile[] = [];
+  /**
+   * Live TECTONIC TUNNEL DRILL bore sessions (pillar 4).
+   *
+   * The drill used to be a single instantaneous `meleeHitCircle` burst: one 76px
+   * damage check, ~30% of the torque bar spent with almost no propulsion, and no
+   * way to shred through a shield or a bridge. A session instead runs a bounded
+   * continuous bore — jet thrust along the aim axis, torque drained per second,
+   * and a contact-shred tick every 90ms escalating into a finisher ram.
+   */
+  public activeDrills: DrillSession[] = [];
+  /**
+   * Set when a pickup is consumed by a hazard, so `BattleScene` can immediately
+   * cycle a fresh sky drop elsewhere instead of waiting out the 10.5s timer.
+   * Consumed (cleared) by the scene.
+   */
+  public weaponRespawnRequested = false;
   public vortices: VortexOrb[] = [];
   private grappleTethers: ActiveGrappleTether[] = [];
   private pianos: FallingPiano[] = [];
@@ -462,19 +543,36 @@ export class WeaponSystem {
     const sx = fighter.x + nx * 44;
     const sy = fighter.y + ny * 44;
 
+    // Pillar 5: `v_yeet = fighter.vel * 0.45 + aimDir * (baseThrowSpeed /
+    // sqrt(weaponMass))`, with mass-appropriate spin. Axes/saws/hammers spin
+    // end-over-end; staffs/spears throw javelin-style and get aerodynamic
+    // alignment torque along velocity instead (applied in the pickup loop).
+    const launch = computeYeetLaunch({
+      fighterVelXPxS: stepToPxPerSec(fighter.body.velocity.x),
+      fighterVelYPxS: stepToPxPerSec(fighter.body.velocity.y),
+      aimX: nx,
+      aimY: ny,
+      weaponId: wid,
+      emptyGun: !hadCharge,
+    });
+
     const body = this.scene.matter.bodies.rectangle(sx, sy, 38, 28, {
-      restitution: 0.65,
+      // Restitution inside the spec's 0.45-0.70 ricochet band.
+      restitution: 0.55,
       friction: 0.22,
       frictionAir: 0.006,
       angle: aimAng,
+      slop: SLOP_PX,
       label: 'thrown_weapon',
     });
     this.scene.matter.world.add(body);
     this.scene.matter.body.setVelocity(body, {
-      x: safeClamp(nx * 26.5 + fighter.body.velocity.x * 0.35, -36, 36),
-      y: safeClamp(ny * 26.5 - 1.0 + fighter.body.velocity.y * 0.35, -36, 36),
+      x: safeClamp(pxPerSecToStep(launch.vx), -36, 36),
+      y: safeClamp(pxPerSecToStep(launch.vy), -36, 36),
     });
-    this.scene.matter.body.setAngularVelocity(body, 0.42 * Math.sign(nx || 1));
+    // Matter's angularVelocity is rad per 60Hz base tick, the same per-second ->
+    // per-tick conversion the linear helpers use.
+    this.scene.matter.body.setAngularVelocity(body, pxPerSecToStep(launch.omega));
 
     const container = this.scene.add.container(sx, sy).setDepth(24);
     const icon = this.scene.add
@@ -484,7 +582,15 @@ export class WeaponSystem {
     container.add(icon);
     container.setRotation(aimAng);
 
-    this.juice.comicPopup(fighter.x, fighter.y - 28, 'YEET!!', '#ffffff', 24);
+    // An exhausted finite weapon gets the overdrive callout alongside its 1.35x
+    // velocity boost.
+    this.juice.comicPopup(
+      fighter.x,
+      fighter.y - 28,
+      launch.emptyBoostApplied ? 'EMPTY YEET!!' : 'YEET!!',
+      launch.emptyBoostApplied ? '#ffd32a' : '#ffffff',
+      24
+    );
 
     this.pickups.push({
       weaponId: wid,
@@ -494,6 +600,12 @@ export class WeaponSystem {
       thrownBySlot: fighter.slot,
       thrownHotMs: 950,
       ttlMs: hadCharge ? 14000 : 2500,
+      prevVx: body.velocity.x,
+      prevVy: body.velocity.y,
+      hasBounced: false,
+      thrownAtMs: 0,
+      throwMass: launch.mass,
+      throwStyle: launch.style,
     });
   }
 
@@ -590,23 +702,54 @@ export class WeaponSystem {
       baseReloadDelay + magDepletedBonus
     );
 
-    // Trigger crisp spring-driven gun kickback, muzzle climb & breech stretch on every weapon fire!
+    // Pillar 4: directional recoil conservation, `F = -aimDir * (recoil / mass)`.
+    //
+    // Previously the raw authored `recoil` was applied directly in Matter *step*
+    // units, so a shotgun (10.5) kicked at ~630 px/s and even a pistol (2.4) at
+    // ~144 px/s — far outside the intended feel bands. `computeRecoilImpulse`
+    // classifies the weapon and maps it into the requested px/s band (micro 15-45
+    // for pistols/SMGs; boost 140-260 for shotguns/bazookas/railguns, so
+    // recoil-boosting and shotgun-jumps read; sustained for gatlings with an
+    // air-cap and ground-friction damping so they never throw a player
+    // off-screen), then applies the Newtonian mass divisor.
+    const recoil =
+      wSpec.recoil !== 0
+        ? computeRecoilImpulse({
+            weaponId: fighter.weaponId ?? wid,
+            authoredRecoil: wSpec.recoil,
+            aimX: nx,
+            aimY: ny,
+            fighterMass: fighter.spec.mass,
+            isBoss: fighter.isBoss,
+            grounded: fighter.isGrounded(),
+          })
+        : null;
+
+    // Crisp spring-driven gun kickback, muzzle climb & breech stretch on every
+    // weapon fire. Driven from the *calibrated* impulse so the visual kick tracks
+    // the real physics, and resolved entirely inside the rig — independent of the
+    // hitbox, so a strong kick can never break aiming.
+    const kick = recoil
+      ? computeSpriteKickback(recoil.cls, recoil.speedPxS, nx, ny)
+      : null;
     fighter.rig.triggerGunRecoil(
-      Phaser.Math.Clamp(0.8 + Math.abs(wSpec.recoil) * 0.14, 0.8, 1.75)
+      Phaser.Math.Clamp(
+        kick ? 0.8 + Math.hypot(kick.offsetX, kick.offsetY) * 0.075 : 0.8,
+        0.8,
+        1.75
+      )
     );
 
-    if (wSpec.recoil !== 0) {
-      // Newtonian Mass-Scaled Recoil (J_recoil / m_shooter): nimble lightweights rocket-jump, heavy anvils plant firm!
-      const massRecoilScale = fighter.isBoss
-        ? 0.35
-        // Dimensionless ratio: the 1.08 reference tracks the recalibrated mass
-        // scale (roster mean 1.08) so recoil feel per shape is preserved.
-        : Phaser.Math.Clamp(1.08 / fighter.spec.mass, 0.58, 1.52);
-      const effRecoil = wSpec.recoil * massRecoilScale;
+    if (recoil) {
+      // Momentum-conserving delta-v on the shooter.
       this.scene.matter.body.setVelocity(fighter.body, {
-        x: safeClamp(fighter.body.velocity.x - nx * effRecoil, -34, 34),
+        x: safeClamp(
+          fighter.body.velocity.x + pxPerSecToStep(recoil.vx),
+          -34,
+          34
+        ),
         y: safeClamp(
-          fighter.body.velocity.y - ny * effRecoil * 0.92,
+          fighter.body.velocity.y + pxPerSecToStep(recoil.vy),
           -34,
           34
         ),
@@ -1818,21 +1961,19 @@ export class WeaponSystem {
         arena.severChainNear(cx, cy, 74);
         arena.damageAtRadius(cx, cy, 86, wSpec.damage * 2.6);
         this.juice.impactBurst(cx, cy, 0xfeca57, 8);
-        this.meleeHitCircle(
-          fighter,
-          cx,
-          cy,
-          76,
-          wSpec.damage,
-          wSpec.knockback,
-          nx,
-          ny - 0.15,
-          'DRILLED!!',
-          allFighters,
-          arena,
-          onEliminateCheck,
-          32
-        );
+        // Begin a continuous bore instead of resolving everything in one instant.
+        this.activeDrills = this.activeDrills.filter((d) => d.slot !== fighter.slot);
+        this.activeDrills.push({
+          slot: fighter.slot,
+          aimX: nx,
+          aimY: ny,
+          elapsedMs: 0,
+          tickAccumMs: 0,
+          ticks: 0,
+          durationMs: DRILL_FINISHER_TICKS * DRILL_TICK_INTERVAL_MS,
+          knockback: wSpec.knockback,
+          structuralMult: 2.6,
+        });
         break;
       }
 
@@ -2985,6 +3126,186 @@ export class WeaponSystem {
     }
   }
 
+  /**
+   * Advance every live drill bore: jet thrust, torque drain, contact-shred ticks
+   * and the finisher ram.
+   *
+   * Thrust is `computeDrillThrust` (2600 px/s^2 scaled by forward input and a
+   * torque-based fade), which is what makes angled drill-dashes and genuine air
+   * recovery possible. Torque is spent *continuously* (34/s faded) rather than in
+   * one wasted burst, and each 90ms tick shreds 4-6 torque off the target (6
+   * against an armored shield) with a 42 px/s micro-pull that drags them into the
+   * spinning tip so the grind sustains. Tick 6 is the finisher: no pull, 22
+   * damage, full knockback.
+   */
+  private updateDrillSessions(
+    safeDt: number,
+    fighters: Fighter[],
+    arena: BuiltArena,
+    onEliminateCheck: (
+      victim: Fighter,
+      attacker: Fighter | null,
+      word?: string
+    ) => void
+  ): void {
+    if (this.activeDrills.length === 0) return;
+    const dtSec = safeDt / 1000;
+
+    for (let i = this.activeDrills.length - 1; i >= 0; i--) {
+      const d = this.activeDrills[i];
+      if (!d) {
+        this.activeDrills.splice(i, 1);
+        continue;
+      }
+      const f = fighters.find((x) => x.slot === d.slot);
+      if (!f || !f.alive || f.weaponId !== 'drill') {
+        this.activeDrills.splice(i, 1);
+        continue;
+      }
+
+      d.elapsedMs += safeDt;
+      d.tickAccumMs += safeDt;
+
+      const aimLen = Math.hypot(d.aimX, d.aimY) || 1;
+      const ax = d.aimX / aimLen;
+      const ay = d.aimY / aimLen;
+
+      // ── Jet thrust + continuous torque drain ────────────────────────────────
+      const moveAlongAim = f.lastMoveX * ax + f.lastMoveY * ay;
+      const thrust = computeDrillThrust({
+        aimX: ax,
+        aimY: ay,
+        moveAlongAim,
+        torque: f.weaponCharge,
+        torqueMax: f.maxWeaponCharge,
+      });
+      f.weaponCharge = Math.max(
+        0,
+        f.weaponCharge - thrust.torqueDrainPerSec * dtSec
+      );
+      this.scene.matter.body.setVelocity(f.body, {
+        x: safeClamp(
+          f.body.velocity.x + pxPerSecToStep(thrust.ax * dtSec),
+          -34,
+          34
+        ),
+        y: safeClamp(
+          f.body.velocity.y + pxPerSecToStep(thrust.ay * dtSec),
+          -34,
+          34
+        ),
+      });
+
+      // ── Contact-shred ticks ─────────────────────────────────────────────────
+      while (
+        d.tickAccumMs >= DRILL_TICK_INTERVAL_MS &&
+        d.ticks < DRILL_FINISHER_TICKS
+      ) {
+        d.tickAccumMs -= DRILL_TICK_INTERVAL_MS;
+
+        const tipX = f.x + ax * 56;
+        const tipY = f.y + ay * 56;
+        const tipRadius = d.ticks + 1 >= DRILL_FINISHER_TICKS ? 76 : 40;
+
+        // Detect an armored shield in the cone BEFORE resolving the tick, because
+        // grinding one costs more torque and shoves the driller back.
+        let againstShield = false;
+        for (const t of fighters) {
+          if (t === f || !t.alive || t.team === f.team) continue;
+          const dist = Math.hypot(t.x - tipX, t.y - tipY);
+          if (dist > tipRadius + (t.isBoss ? 60 : t.spec.radius)) continue;
+          if (t.shieldActive) againstShield = true;
+        }
+
+        const tick = drillShredTick({
+          sustainedTicks: d.ticks,
+          againstShield,
+          aimX: ax,
+          aimY: ay,
+        });
+        d.ticks += 1;
+
+        // Structural demolition keeps running for the whole bore, so the drill
+        // genuinely tunnels through bridges and snaps pendulum chains.
+        arena.severChainNear(tipX, tipY, 74);
+        arena.damageAtRadius(tipX, tipY, 62, tick.damage * d.structuralMult);
+
+        // Shred torque off everything caught in the tip.
+        for (const t of fighters) {
+          if (t === f || !t.alive || t.team === f.team) continue;
+          const dist = Math.hypot(t.x - tipX, t.y - tipY);
+          if (dist > tipRadius + (t.isBoss ? 60 : t.spec.radius)) continue;
+          t.weaponCharge = Math.max(0, t.weaponCharge - tick.torqueShred);
+        }
+
+        // Armored shields shove the driller back off the tip.
+        if (tick.pushbackX !== 0 || tick.pushbackY !== 0) {
+          this.scene.matter.body.setVelocity(f.body, {
+            x: safeClamp(
+              f.body.velocity.x + pxPerSecToStep(tick.pushbackX * dtSec * 8),
+              -34,
+              34
+            ),
+            y: safeClamp(
+              f.body.velocity.y + pxPerSecToStep(tick.pushbackY * dtSec * 8),
+              -34,
+              34
+            ),
+          });
+        }
+
+        this.juice.impactBurst(tipX, tipY, 0xfeca57, tick.finisher ? 14 : 5);
+        if (tick.finisher) sound.playHeavyHit();
+
+        if (tick.finisher) {
+          // Finisher ram: full knockback launch along the bore axis.
+          this.meleeHitCircle(
+            f,
+            tipX,
+            tipY,
+            tipRadius,
+            tick.damage,
+            d.knockback,
+            ax,
+            ay - 0.15,
+            'DRILLED!!',
+            fighters,
+            arena,
+            onEliminateCheck,
+            32
+          );
+        } else {
+          // Grind tick: micro-pull DRAGS the target into the tip (negative
+          // knockback along the aim axis) so the bore sustains contact.
+          this.meleeHitCircle(
+            f,
+            tipX,
+            tipY,
+            tipRadius,
+            tick.damage,
+            -pxPerSecToStep(Math.hypot(tick.pullX, tick.pullY)) * 2.2,
+            ax,
+            ay,
+            'GRIND!',
+            fighters,
+            arena,
+            onEliminateCheck,
+            12
+          );
+        }
+      }
+
+      // Bore ends on the finisher, on timeout, or when the torque bar runs dry.
+      if (
+        d.ticks >= DRILL_FINISHER_TICKS ||
+        d.elapsedMs >= d.durationMs ||
+        f.weaponCharge <= 0
+      ) {
+        this.activeDrills.splice(i, 1);
+      }
+    }
+  }
+
   public meleeHitCircle(
     attacker: Fighter,
     cx: number,
@@ -3172,6 +3493,10 @@ export class WeaponSystem {
     const safeDt = Math.min(50, Math.max(0.1, dt));
     const dtStep = safeDt / 16.667;
 
+    // Continuous drill bores (pillar 4) resolve before projectiles so a spinning
+    // tip can deflect a round on the same tick it is fired into.
+    this.updateDrillSessions(safeDt, fighters, arena, onEliminateCheck);
+
     // -----------------------------------------------------------------------
     // 0a. Magnetized Fighter Junkyard Attractor!
     // Any fighter hit by the ACME Super-Magnet yanks crates, TNT barrels,
@@ -3254,6 +3579,120 @@ export class WeaponSystem {
       }
       pk.ttlMs -= safeDt;
       pk.thrownHotMs = Math.max(0, pk.thrownHotMs - safeDt);
+      pk.thrownAtMs = (pk.thrownAtMs ?? 0) + safeDt;
+
+      // ── Pillar 5: surface ricochets with tangential spin coupling ──────────
+      // Matter resolves the bounce with its own restitution, but the spec wants
+      // thrown weapons to visibly convert horizontal speed into spin and back,
+      // so they tumble, skitter and ricochet into opponents around cover. A sign
+      // flip on an axis means Matter just resolved a contact on that axis, so
+      // that axis is the contact normal; the bounce is then re-resolved through
+      // the throw solver inside the 0.45-0.70 restitution band.
+      {
+        const pvx = pk.prevVx ?? pk.body.velocity.x;
+        const pvy = pk.prevVy ?? pk.body.velocity.y;
+        const cvx = pk.body.velocity.x;
+        const cvy = pk.body.velocity.y;
+        const flippedX = pvx * cvx < 0 && Math.abs(pvx) > 0.6;
+        const flippedY = pvy * cvy < 0 && Math.abs(pvy) > 0.6;
+        if (flippedX || flippedY) {
+          // Normal points back the way the weapon came.
+          const nnx = flippedX ? -Math.sign(pvx) : 0;
+          const nny = flippedY ? -Math.sign(pvy) : 0;
+          const ric = resolveThrowRicochet({
+            vx: stepToPxPerSec(pvx),
+            vy: stepToPxPerSec(pvy),
+            omega: stepToPxPerSec(pk.body.angularVelocity),
+            normalX: nnx,
+            normalY: nny,
+            restitution: 0.55,
+            surfaceRoughness: 0.55,
+            radiusPx: 19,
+          });
+          if (ric.bounced) {
+            pk.hasBounced = true;
+            this.scene.matter.body.setVelocity(pk.body, {
+              x: safeClamp(pxPerSecToStep(ric.vx), -36, 36),
+              y: safeClamp(pxPerSecToStep(ric.vy), -36, 36),
+            });
+            this.scene.matter.body.setAngularVelocity(
+              pk.body,
+              pxPerSecToStep(ric.omega)
+            );
+          }
+        }
+        pk.prevVx = pk.body.velocity.x;
+        pk.prevVy = pk.body.velocity.y;
+      }
+
+      // Javelin-style throws align point-first along their velocity vector.
+      if (pk.throwStyle === 'javelin' && !pk.settled) {
+        const align = javelinAlignmentTorque(
+          pk.body.angle,
+          pk.body.velocity.x,
+          pk.body.velocity.y
+        );
+        if (Math.abs(align) > 1e-4) {
+          const dtSec = Math.min(0.05, safeDt / 1000);
+          this.scene.matter.body.setAngularVelocity(
+            pk.body,
+            safeClamp(pk.body.angularVelocity + align * dtSec, -32, 32)
+          );
+        }
+      }
+
+      // ── Pillar 9: pickups must be resolved against hazards, not just floors ─
+      // A weapon sinking into magma/lava/acid/void ignites and hands off to the
+      // spawner for a fresh drop elsewhere, instead of hovering and buzzing over
+      // the hazard.
+      {
+        // `BuiltArena` exposes a flat `hazardY` plus `hazardType`. Note `ocean` is
+        // deliberately NOT a destroy hazard: pickups float on water via the
+        // buoyancy pass above, so only lava and the abyss consume them.
+        const hazY = arena.hazardY;
+        const hazKind: 'lava' | 'acid' | 'void' | 'none' =
+          hazY === null || arena.hazardType === 'none' || arena.hazardType === 'ocean'
+            ? 'none'
+            : arena.hazardType === 'abyss'
+              ? 'void'
+              : 'lava';
+        const pkSpeedPxS = stepToPxPerSec(
+          Math.hypot(pk.body.velocity.x, pk.body.velocity.y)
+        );
+        const haz = resolvePickupHazard({
+          pickupX: pk.body.position.x,
+          pickupY: pk.body.position.y,
+          hazardSurfaceY: hazY ?? null,
+          hazardKind: hazKind,
+          speedPxS: pkSpeedPxS,
+          restingOnPlatform: Boolean(pk.settled),
+        });
+        if (haz.vaporize) {
+          if (haz.burst === 'fiery-splash') {
+            this.juice.impactBurst(pk.body.position.x, pk.body.position.y, 0xff9f43, 14);
+            sound.playExplosion();
+          } else {
+            this.juice.impactBurst(pk.body.position.x, pk.body.position.y, 0x9b59ff, 12);
+            sound.playPortalWarp();
+          }
+          this.juice.comicPopup(
+            pk.body.position.x,
+            pk.body.position.y - 26,
+            haz.burst === 'fiery-splash' ? 'INCINERATED!' : 'VAPORIZED!',
+            haz.burst === 'fiery-splash' ? '#ff9f43' : '#9b59ff',
+            18
+          );
+          pk.removed = true;
+          pk.body && this.scene.matter.world.remove(pk.body);
+          pk.container.destroy();
+          pk.parachuteImg?.destroy();
+          pk.dropShadowImg?.destroy();
+          this.pickups.splice(i, 1);
+          // Cycle a fresh drop elsewhere so the arena never runs dry.
+          this.weaponRespawnRequested = true;
+          continue;
+        }
+      }
 
       // ── Resting settle: kill the micro-vibration on landed pickups ──────────
       // A dropped weapon resting on a platform was re-corrected by Matter's
@@ -3283,6 +3722,22 @@ export class WeaponSystem {
         }
       } else if (pk.settled) {
         pk.settled = false;
+      } else if (pk.hasBounced) {
+        // Below the arming threshold a thrown weapon is no longer lethal and
+        // bleeds off smoothly into a pickable drop rather than buzzing to a stop.
+        const damp = settleDamping(
+          stepToPxPerSec(Math.hypot(pk.body.velocity.x, pk.body.velocity.y))
+        );
+        if (damp.settle) {
+          this.scene.matter.body.setVelocity(pk.body, {
+            x: pk.body.velocity.x * damp.velocityRetention,
+            y: pk.body.velocity.y * damp.velocityRetention,
+          });
+          this.scene.matter.body.setAngularVelocity(
+            pk.body,
+            pk.body.angularVelocity * damp.omegaRetention
+          );
+        }
       }
 
       pk.container.setPosition(pk.body.position.x, pk.body.position.y);
@@ -3345,22 +3800,45 @@ export class WeaponSystem {
           f.y - pk.body.position.y
         );
 
+        // ── Pillar 5: kinetic impact scaling + owner grace ────────────────────
+        // Damage was a flat 26 gated on a hardcoded 5.5-step (~330 px/s) speed,
+        // and the owner was *permanently* immune. Now damage and knockback scale
+        // with impact speed and weapon mass, the weapon stays lethal only down to
+        // the 190 px/s arming threshold, and the owner is protected by a 280ms
+        // grace window that ends early on a bounce (so a point-blank yeet never
+        // self-damages, but a weapon ricocheting back later can).
+        const relSpeedPxS = stepToPxPerSec(
+          Math.hypot(
+            pk.body.velocity.x - f.body.velocity.x,
+            pk.body.velocity.y - f.body.velocity.y
+          )
+        );
+        const impact = computeYeetImpact({
+          relSpeedPxS,
+          weaponId: pk.weaponId,
+          massOverride: pk.throwMass,
+        });
+        const isOwner = pk.thrownBySlot === f.slot;
+        const ownerAllowed = ownerMayBeHit({
+          msSinceThrow: pk.thrownAtMs ?? 0,
+          hasBounced: Boolean(pk.hasBounced),
+        });
         if (
           pk.thrownHotMs > 0 &&
-          pk.thrownBySlot !== f.slot &&
-          speed > 5.5 &&
+          impact.armed &&
+          (!isOwner || ownerAllowed) &&
           dist < (f.isBoss ? 78 : 46)
         ) {
           const attacker =
             fighters.find((x) => x.slot === pk.thrownBySlot) ?? null;
-          if (!attacker || attacker.team !== f.team) {
+          if (!attacker || attacker.team !== f.team || isOwner) {
             sound.playBonk();
             const died = f.takeHit({
-              damage: 26,
+              damage: impact.damage,
               knockX: safeClamp(pk.body.velocity.x * 1.25, -34, 34),
               knockY: safeClamp(pk.body.velocity.y * 0.9 - 5, -34, 34),
-              attacker,
-              comicWord: 'BONK!!',
+              attacker: isOwner ? null : attacker,
+              comicWord: impact.kineticSmash ? 'KINETIC SMASH!!' : 'BONK!!',
               spinTorque: 0.42,
             });
             this.onHitstop?.(30);
@@ -3369,7 +3847,7 @@ export class WeaponSystem {
               x: -pk.body.velocity.x * 0.4,
               y: -6,
             });
-            if (died) onEliminateCheck(f, attacker, 'YEETED!!');
+            if (died) onEliminateCheck(f, isOwner ? null : attacker, 'YEETED!!');
             break;
           }
         }
@@ -4449,8 +4927,12 @@ export class WeaponSystem {
             }
 
             const spd = Math.hypot(p.vx, p.vy) || 1;
-            // OVERHAULED SHIELD PERFECT PARRY REFLECTION!!
-            // Parrying any standard projectile during the 190ms Frame-1 window reflects it along your aim!
+            // Pillar 6: PERFECT PARRY reflection. Parrying a projectile inside the
+            // 130ms window (was 190ms) reflects it along the true mirror vector
+            // `R = V - 2*dot(V,N)*N` at 1.35x speed, biased slightly back toward
+            // the attacker, with the owner flipped and lifetime refreshed. The
+            // previous version redirected along the defender's own aim at 1.42x,
+            // which discarded the incoming angle entirely.
             if (f.shieldActive && f.shieldStartupMs > 0) {
               f.takeHit({
                 damage: p.damage,
@@ -4462,17 +4944,34 @@ export class WeaponSystem {
               });
               // Preserve a 55ms multi-shot parry grace window so full Shotgun / 3-Card bursts reflect cleanly!
               f.shieldStartupMs = Math.max(f.shieldStartupMs, 55);
-              const rLen = Math.hypot(f.aimX, f.aimY) || 1;
-              const rx = f.aimX / rLen;
-              const ry = f.aimY / rLen;
-              const reflSpd = safeClamp(spd * 1.42, 16, 36);
+              // Shield normal is the direction the defender faces.
+              const refl = reflectProjectile({
+                // Projectile velocities are stored in Matter step units here, so
+                // the mirror is computed in those units and stays consistent.
+                vx: p.vx,
+                vy: p.vy,
+                normalX: f.aimX,
+                normalY: f.aimY,
+                biasTowardAttacker: Boolean(p.owner && p.owner.alive),
+                attackerX: p.owner?.x,
+                attackerY: p.owner?.y,
+                reflectX: p.x,
+                reflectY: p.y,
+              });
+              const rLen = Math.hypot(refl.vx, refl.vy) || 1;
+              const rx = refl.vx / rLen;
+              const ry = refl.vy / rLen;
+              const reflSpd = safeClamp(rLen, 16, 36);
               p.owner = f;
               p.vx = rx * reflSpd;
               p.vy = ry * reflSpd;
               p.x = f.x + rx * 42;
               p.y = f.y + ry * 42;
               p.damage = Math.round(p.damage * 1.35);
+              // Refreshed lifetime so the counter-shot can actually reach its target.
               p.ageMs = 0;
+              p.maxAgeMs = Math.max(p.maxAgeMs, refl.lifetimeMs);
+              p.bouncesLeft = Math.max(p.bouncesLeft, 1);
               p.hitSlots = [];
               p.sprite.setTint(0xffd32a).setRotation(Math.atan2(p.vy, p.vx));
               this.juice.comicPopup(

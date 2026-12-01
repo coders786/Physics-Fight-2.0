@@ -92,6 +92,17 @@ export interface SupportQueryHit {
   slopeAngle: number;
   supportVx: number;
   normalX: number;
+  /**
+   * Vertical extent (px) of the solid that was contacted.
+   *
+   * Added for pillar 7: wall-slide and `WALL KICK!` must be geometrically
+   * restricted to genuine vertical walls, pillars and thick blocks, and rejected
+   * on thin one-way shelves and floating ledges. Without the contacted body's
+   * height the fighter had no way to tell a 400px wall from a 20px ledge edge,
+   * which is exactly why `WALL KICK!` re-triggered endlessly under thin ledges.
+   * 0 when nothing was hit.
+   */
+  boxHeightPx: number;
 }
 
 export interface DestructiblePlatform {
@@ -3215,6 +3226,7 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: 0,
             normalX: dLeft < dRight ? -1 : 1,
+            boxHeightPx: box.maxY - box.minY,
           };
         }
       }
@@ -3228,6 +3240,7 @@ export class ArenaBuilder {
               slopeAngle: Phaser.Math.Clamp(bp.body.angle, -0.55, 0.55),
               supportVx: bp.body.velocity.x,
               normalX: x < bp.body.position.x ? -1 : 1,
+              boxHeightPx: b.max.y - b.min.y,
             };
           }
         }
@@ -3248,6 +3261,8 @@ export class ArenaBuilder {
               slopeAngle: Phaser.Math.Clamp(pb.angle, -0.55, 0.55),
               supportVx: pb.velocity.x - pb.angularVelocity * dy,
               normalX: dx < 0 ? -1 : 1,
+              // A seesaw plank is a thin tilting deck, never a kickable wall.
+              boxHeightPx: pb.bounds.max.y - pb.bounds.min.y,
             };
           }
         }
@@ -3261,6 +3276,7 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: pr.body.velocity.x,
             normalX: x < pr.body.position.x ? -1 : 1,
+            boxHeightPx: b.max.y - b.min.y,
           };
         }
       }
@@ -3280,10 +3296,11 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: mp.body.velocity.x,
             normalX: x < mp.body.position.x ? -1 : 1,
+            boxHeightPx: b.max.y - b.min.y,
           };
         }
       }
-      return { hit: false, slopeAngle: 0, supportVx: 0, normalX: 0 };
+      return { hit: false, slopeAngle: 0, supportVx: 0, normalX: 0, boxHeightPx: 0 };
     };
 
     const projectShadowY = (x: number, y: number): number | null => {
