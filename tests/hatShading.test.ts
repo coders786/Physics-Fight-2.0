@@ -651,8 +651,10 @@ describe('shading is applied once, from one place', () => {
     // through to the next `else if` without `ctx.restore()` or a seat collar. The clip
     // stays on the stack and the hat floats off the crown on silhouettes that need one.
     const lines = codeOf('ProceduralTextures.ts').split('\n');
-    const start = lines.findIndex((l) => l.includes('export function getHatTexture'));
-    expect(start, 'getHatTexture must exist').toBeGreaterThanOrEqual(0);
+    // The bake chain lives in `drawBakedHatArt`, extracted from `getHatTexture` so the
+    // baker can run against a validating canvas in Node.
+    const start = lines.findIndex((l) => l.includes('export function drawBakedHatArt'));
+    expect(start, 'drawBakedHatArt must exist').toBeGreaterThanOrEqual(0);
     const end = lines.findIndex((l, i) => i > start && l.includes('applyHatShading('));
     expect(end, 'the shared shading call must terminate the chain').toBeGreaterThan(start);
     const body = lines.slice(start, end);
