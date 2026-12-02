@@ -2225,6 +2225,14 @@ export function drawBakedHatArt(
   ctx.closePath();
   ctx.clip();
 
+  if (hat === 'none') {
+    // Nothing to draw, but the crown clip above was taken unconditionally, so it must be
+    // released here too. `getHatTexture` returns null before ever baking `none`, which
+    // is why this never showed up in the shop -- and why the save/restore balance test is
+    // the only thing that can catch it.
+    ctx.restore();
+    return;
+  }
   if (hat === 'crown') {
     drawCrownShadow(22, 3.8);
     // ---- IMPERIAL SOVEREIGN -------------------------------------------------
@@ -2959,6 +2967,11 @@ export function drawBakedHatArt(
     drawShapeMatchedSeatCollar(ctx, cx, baseY, 21, geom, '#facc15', INK);
   } else {
     drawHyperStylizedHat(ctx, hat, cx, baseY, drawCrownShadow, shape);
+    // Release the crown clip taken at the top of this function. The eleven baked
+    // branches each end with their own restore; the fall-through path clips inside
+    // `drawHyperStylizedHat` and restores only THAT, so without this the outer clip
+    // stays on the stack and the shading pass below composites inside a stale clip.
+    ctx.restore();
   }
 
   // ------------------------------------------------------------------
@@ -9703,7 +9716,7 @@ export function getHatCardHeroTexture(
 /**
  * The measured hero bake: ink scan -> framing -> glass bust -> hat -> legibility passes.
  */
-function bakeHatCardHero(
+export function bakeHatCardHero(
   ctx: CanvasRenderingContext2D,
   scene: Phaser.Scene,
   hatKey: string | null

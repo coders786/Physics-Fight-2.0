@@ -666,9 +666,10 @@ describe('shading is applied once, from one place', () => {
     const marks = body
       .map((l, i) => ({ i, m: l.match(BR) }))
       .filter((e): e is { i: number; m: RegExpMatchArray } => e.m !== null);
-    // All 30 registry hats minus the 18 that fall through to `drawHyperStylizedHat` and
-    // minus `none`, which bakes no texture at all: eleven branches.
-    expect(marks.length).toBe(HATS.length - 19);
+    // All 30 registry hats minus the 18 that fall through to `drawHyperStylizedHat`:
+    // twelve branches, `none` among them. `none` draws nothing but still has to release
+    // the crown clip, which is precisely why it is a branch and not an early return.
+    expect(marks.length).toBe(HATS.length - 18);
 
     for (let k = 0; k < marks.length; k++) {
       const from = marks[k]!.i;

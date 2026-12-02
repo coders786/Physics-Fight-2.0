@@ -84,6 +84,22 @@ type ClassFilter = 'all' | FighterClass;
 type SkinTierFilter = 'all' | 'core' | 'rare' | 'mythic';
 type ColorChannel = 'primary' | 'accent';
 
+/**
+ * Hat cards whose creation threw, most recent render first.
+ *
+ * The card loop survives a failure per hat (see renderHatsTab), but silently skipping a
+ * hat would turn a renderer bug into a mysteriously absent shop item, so dev builds list
+ * the offenders at the bottom of the grid and the console always gets the stack.
+ */
+const hatCardFailures: { id: string; message: string }[] = [];
+
+function recordHatCardFailure(id: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  hatCardFailures.unshift({ id, message });
+  if (hatCardFailures.length > 8) hatCardFailures.pop();
+  console.error(`[locker] hat card failed to build: ${id}`, err);
+}
+
 export class LockerScene extends Phaser.Scene {
   private bgImg!: Phaser.GameObjects.Image;
   private uiRoot!: Phaser.GameObjects.Container;
@@ -1500,6 +1516,14 @@ export class LockerScene extends Phaser.Scene {
     };
 
     slice.forEach((ht, index) => {
+      // One bad card must never empty the grid. The shop builds every card in this one
+      // loop, so an exception in any single hat's bake used to abort here and leave the
+      // player staring at an empty panel -- or at only the hats before the failing one,
+      // which is exactly what shipped: with ALL HATS the grid showed `none` (the one hat
+      // that bakes no texture) and nothing after it, and with any tier filter it showed
+      // nothing at all, because the first card was already a real bake.
+      // Record and continue instead; dev builds name the offender on the panel.
+      try {
       const col = index % 4;
       const row = Math.floor(index / 4);
       const x = 562 + col * 184;
@@ -1696,7 +1720,27 @@ export class LockerScene extends Phaser.Scene {
 
       this.attachCardChoreography(item, hit, index);
       this.gridContainer.add(item);
+      } catch (err) {
+        recordHatCardFailure(ht.id, err);
+      }
     });
+
+    // Dev-only: an empty or short grid is a bug report, not a design choice. Name the
+    // hats that failed so the next person does not have to guess from a screenshot.
+    if (import.meta.env.DEV && hatCardFailures.length > 0) {
+      const seen = new Set<string>();
+      const lines = hatCardFailures
+        .filter((f) => (seen.has(f.id) ? false : (seen.add(f.id), true)))
+        .slice(0, 4)
+        .map((f) => `CARD BUILD FAILED: ${f.id} - ${f.message}`);
+      const errTxt = this.add.text(562, 700, lines.join('\\n'), {
+        fontFamily: '"Courier New", monospace',
+        fontSize: '10px',
+        color: '#ff6b81',
+        resolution: 2,
+      });
+      this.gridContainer.add(errTxt);
+    }
 
     if (totalPages > 1) {
       const barY = 652;
