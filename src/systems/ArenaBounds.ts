@@ -36,17 +36,12 @@
  * `ArenaLayoutSpec`. A real tuple type, not an interface with numeric keys, so it can
  * be destructured and so `ArenaLayoutSpec['platforms'][number]` is assignable to it.
  */
-export type PlatformTuple = [
-  number,
-  number,
-  number,
-  number,
-  number,
-  boolean,
-  PlatformKind?,
-];
+import type { PlatformKind, PlatformTuple } from '../data/ArenaLayouts';
 
-import type { PlatformKind } from '../data/ArenaLayouts';
+// The tuple type moved to ArenaLayouts when it grew per-platform colour, mode and
+// restitution slots for the geometry/dressing split; re-exported here so the existing
+// consumers keep importing it from one place.
+export type { PlatformTuple };
 
 export interface BoundsRect {
   minX: number;

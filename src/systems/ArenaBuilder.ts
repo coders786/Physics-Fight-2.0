@@ -1402,6 +1402,35 @@ export class ArenaBuilder {
       return spr;
     };
 
+    // ------------------------------------------------------------------
+    // GEOMETRY COMES FROM THE LAYOUT TABLE; the per-arena switch below adds
+    // dressing only. These tuples were transpiled 1:1 from the legacy
+    // addPlatform call sites -- same arguments, same source order, because
+    // one-way category bits and destructible registration are order-sensitive
+    // and reordering them would silently change gameplay. Mode-conditional
+    // and bounds-derived ledges stay in their cases; platformsSkipped records
+    // how many per arena so the audit suite never overclaims coverage.
+    // ------------------------------------------------------------------
+    for (const tuple of ARENA_LAYOUTS[arenaId]?.platforms ?? []) {
+      const [px, py, pw, ph, pAngle, pDestructible, pFill, pTrim, pMode, pRest] = tuple;
+      // Mode-tagged ledges: the 4-player grand variants and their 2-player
+      // counterparts occupy the same table slots, so the mode-blind consumers
+      // (bounds, corrections, audit) see exactly what they always did.
+      if (pMode === '4p' && !isGrand4P) continue;
+      if (pMode === '2p' && isGrand4P) continue;
+      addPlatform(
+        px,
+        py,
+        pw,
+        ph,
+        pFill ?? 0x2c3359,
+        pTrim ?? meta.accent,
+        pRest ?? 0.06,
+        pAngle ?? 0,
+        pDestructible ?? false
+      );
+    }
+
     switch (arenaId) {
       case 'flat_dojo': {
         // =====================================================================
@@ -1417,42 +1446,16 @@ export class ArenaBuilder {
 
         // Grand Flanking Colonnade Cloister Wings & Upper Meditation Terraces!
         if (isGrand4P) {
-          addPlatform(-80, 616, 440, 44, 0x422133, 0xff9f43);
-          addPlatform(2680, 616, 440, 44, 0x422133, 0xff9f43);
-          addPlatform(380, 504, 360, 28, 0x4a2438, 0xffd32a);
-          addPlatform(2220, 504, 360, 28, 0x4a2438, 0xffd32a);
         } else {
-          addPlatform(130, 622, 420, 42, 0x422133, 0xff9f43);
-          addPlatform(2470, 622, 420, 42, 0x422133, 0xff9f43);
-          addPlatform(500, 508, 320, 26, 0x4a2438, 0xffd32a);
-          addPlatform(2100, 508, 320, 26, 0x4a2438, 0xffd32a);
         }
 
         // Sacred 3-Tier Pagoda Eaves + High Sovereign Sky-Eave!
-        addPlatform(900, 556, 380, 26, 0x4a2438, 0xff9f43);
-        addPlatform(1700, 556, 380, 26, 0x4a2438, 0xff9f43);
-        addPlatform(1300, 432, 460, 28, 0x592941, 0xffd32a);
-        addPlatform(1300, 304, 340, 24, 0x632d48, 0x74f2ff);
 
         // Upper meditation terraces — high-altitude temple combat!
-        addPlatform(500, 180, 300, 24, 0x592941, 0xffd32a);
-        addPlatform(2100, 180, 300, 24, 0x592941, 0xffd32a);
-        addPlatform(700, 100, 240, 20, 0x632d48, 0x74f2ff);
-        addPlatform(1900, 100, 240, 20, 0x632d48, 0x74f2ff);
-        addPlatform(1300, 60, 200, 16, 0x592941, 0xffd32a);
 
         // Lower cloister galleries — under-deck temple combat!
-        addPlatform(400, 800, 280, 24, 0x4a2438, 0xff9f43);
-        addPlatform(2200, 800, 280, 24, 0x4a2438, 0xff9f43);
-        addPlatform(700, 880, 220, 20, 0x592941, 0xffd32a);
-        addPlatform(1900, 880, 220, 20, 0x592941, 0xffd32a);
 
         // Side meditation alcoves — tighter combat niches between tiers!
-        addPlatform(200, 720, 200, 20, 0x4a2438, 0xff9f43);
-        addPlatform(2560, 720, 200, 20, 0x4a2438, 0xff9f43);
-        addPlatform(1300, 780, 240, 20, 0x592941, 0xffd32a);
-        addPlatform(260, 400, 180, 18, 0x592941, 0xffd32a);
-        addPlatform(2420, 400, 180, 18, 0x592941, 0xffd32a);
 
         // Floating meditation pavilion — slow vertical drift!
         addMovingPlatform(
@@ -1558,31 +1561,12 @@ export class ArenaBuilder {
         hazardY = 945;
         hazardType = 'lava';
 
-        addPlatform(810, 684, 760, 54, 0x2f1829, 0xff5e00);
-        addPlatform(1790, 684, 760, 54, 0x2f1829, 0xff5e00);
-        addPlatform(1300, 556, 520, 28, 0x4a2233, 0xffbe0b, 0.06, 0, true);
-        addPlatform(680, 432, 360, 26, 0x3b1e2e, 0xff9f1a);
-        addPlatform(1920, 432, 360, 26, 0x3b1e2e, 0xff9f1a);
-        addPlatform(1300, 308, 380, 24, 0x3b1e2e, 0xff5e00);
 
         // Upper magma ledges — high-altitude forge combat!
-        addPlatform(300, 120, 280, 24, 0x4a2233, 0xffbe0b);
-        addPlatform(2300, 120, 280, 24, 0x4a2233, 0xffbe0b);
-        addPlatform(500, 200, 220, 20, 0x3b1e2e, 0xff5e00);
-        addPlatform(2100, 200, 220, 20, 0x3b1e2e, 0xff5e00);
-        addPlatform(1300, 140, 240, 18, 0x4a2233, 0xffd32a);
 
         // Lower magma pools — under-forge combat!
-        addPlatform(400, 820, 260, 24, 0x2f1829, 0xff7f50);
-        addPlatform(2200, 820, 260, 24, 0x2f1829, 0xff7f50);
-        addPlatform(700, 900, 200, 18, 0x3b1e2e, 0xff9f1a);
-        addPlatform(1900, 900, 200, 18, 0x3b1e2e, 0xff9f1a);
 
         // Side magma fissures — narrow combat ledges along the walls!
-        addPlatform(100, 500, 160, 18, 0x2f1829, 0xff7f50);
-        addPlatform(2440, 500, 160, 18, 0x2f1829, 0xff7f50);
-        addPlatform(100, 660, 140, 16, 0x3b1e2e, 0xff9f1a);
-        addPlatform(2460, 660, 140, 16, 0x3b1e2e, 0xff9f1a);
 
         const outerX = isGrand4P ? -40 : 120;
         const outerR = isGrand4P ? 2640 : 2480;
@@ -1676,8 +1660,6 @@ export class ArenaBuilder {
         hazardType = 'ocean';
 
         // Inner Fortified Harbor Piers (keeps x=390,y=665 solid for Grapple Slingshot!)
-        addPlatform(410, 668, 400, 48, 0x1e4a6e, 0x00d2d3);
-        addPlatform(2190, 668, 400, 48, 0x1e4a6e, 0x00d2d3);
         if (this.scene.textures.exists('prop_harbor_bastion')) {
           addDeco('prop_harbor_bastion', 310, 528, 1.78, 2.6);
           addDeco('prop_harbor_bastion', 2290, 528, 1.78, 2.6);
@@ -1688,25 +1670,12 @@ export class ArenaBuilder {
         const seaWingR = isGrand4P ? 2690 : 2590;
         addPlatform(seaWingL, 580, 380, 44, 0x1a3f5e, 0x74f2ff);
         addPlatform(seaWingR, 580, 380, 44, 0x1a3f5e, 0x74f2ff);
-        addPlatform(410, 512, 290, 24, 0x24557d, 0xffd32a);
-        addPlatform(2190, 512, 290, 24, 0x24557d, 0xffd32a);
 
         // Upper watchtower crow's nests & signal platforms
-        addPlatform(350, 380, 200, 24, 0x1a3f5e, 0x74f2ff);
-        addPlatform(2250, 380, 200, 24, 0x1a3f5e, 0x74f2ff);
-        addPlatform(1300, 320, 300, 24, 0x24557d, 0xffd32a);
 
         // Lower sea-wall service decks & bilge galleries
-        addPlatform(350, 760, 240, 24, 0x1a3f5e, 0x00d2d3);
-        addPlatform(2250, 760, 240, 24, 0x1a3f5e, 0x00d2d3);
-        addPlatform(600, 810, 200, 20, 0x1a3f5e, 0x00d2d3);
-        addPlatform(2000, 810, 200, 20, 0x1a3f5e, 0x00d2d3);
 
         // Side sea-wall ramps — narrow access platforms along the outer hull!
-        addPlatform(60, 660, 160, 20, 0x1a3f5e, 0x00d2d3);
-        addPlatform(2540, 660, 160, 20, 0x1a3f5e, 0x00d2d3);
-        addPlatform(60, 720, 140, 16, 0x1a3f5e, 0x00d2d3);
-        addPlatform(2560, 720, 140, 16, 0x1a3f5e, 0x00d2d3);
 
         addRestZone(410, 584, 160, 110, true);
         addRestZone(2190, 584, 160, 110, true);
@@ -1942,38 +1911,21 @@ export class ArenaBuilder {
         // Register lower conservatory span first so upper bridge columns seat cleanly onto y = 704!
         addPlatform(1300, 704, isGrand4P ? 1760 : 1480, 38, 0x1d2342, 0x00f5d4);
 
-        addPlatform(740, 568, 660, 46, 0x262b54, 0x70e1f5);
-        addPlatform(1300, 568, 130, 46, 0x262b54, 0xffbe0b);
-        addPlatform(1860, 568, 660, 46, 0x262b54, 0x70e1f5);
 
         addGlassPanel(1150, 560, 165, 24);
         addGlassPanel(1450, 560, 165, 24);
 
-        addPlatform(1300, 440, 480, 26, 0x262b54, 0xff6b81);
-        addPlatform(1300, 308, 360, 24, 0x262b54, 0xffd32a);
 
         // Upper spire pinnacles — high-altitude sky combat!
-        addPlatform(1300, 180, 260, 20, 0x262b54, 0xffd32a);
-        addPlatform(520, 260, 200, 18, 0x222952, 0x70e1f5);
-        addPlatform(2080, 260, 200, 18, 0x222952, 0x70e1f5);
 
         const skyBalcL = isGrand4P ? -40 : 80;
         const skyBalcR = isGrand4P ? 2640 : 2520;
         addPlatform(skyBalcL, 612, 420, 42, 0x222952, 0x70e1f5);
         addPlatform(skyBalcR, 612, 420, 42, 0x222952, 0x70e1f5);
-        addPlatform(580, 440, 320, 24, 0x262b54, 0x00f5d4);
-        addPlatform(2020, 440, 320, 24, 0x262b54, 0x00f5d4);
 
         // Lower glass atrium floors — under-bridge galleries!
-        addPlatform(520, 790, 260, 24, 0x1d2342, 0x00f5d4);
-        addPlatform(2080, 790, 260, 24, 0x1d2342, 0x00f5d4);
-        addPlatform(1300, 830, 300, 20, 0x262b54, 0x70e1f5);
 
         // Side sky-walk catwalks — narrow glass spans along the tower edges!
-        addPlatform(100, 600, 160, 20, 0x262b54, 0x70e1f5);
-        addPlatform(2500, 600, 160, 20, 0x262b54, 0x70e1f5);
-        addPlatform(100, 480, 140, 18, 0x222952, 0x00f5d4);
-        addPlatform(2500, 480, 140, 18, 0x222952, 0x00f5d4);
 
         addRestZone(560, 486, 165, 110, true);
         addRestZone(2040, 486, 165, 110, true);
@@ -2105,28 +2057,12 @@ export class ArenaBuilder {
         );
 
         // Multi-tier interior vault galleries (180px wide vertical jump chimneys!)
-        addPlatform(820, 636, 320, 26, 0x2f365f, 0x00d2d3, 0.08);
-        addPlatform(1780, 636, 320, 26, 0x2f365f, 0x00d2d3, 0.08);
-        addPlatform(1300, 508, 280, 26, 0x2f365f, 0xff9f43, 0.08, 0, true);
-        addPlatform(420, 508, 300, 26, 0x2f365f, 0xffbe0b, 0.08);
-        addPlatform(2180, 508, 300, 26, 0x2f365f, 0xffbe0b, 0.08);
-        addPlatform(1300, 368, 280, 24, 0x2f365f, 0x00f5d4, 0.08);
 
         // Upper vault crown shelves — clear of [980..1160] & [1440..1620] jump chimneys!
-        addPlatform(420, 200, 240, 20, 0x2f365f, 0x00f5d4);
-        addPlatform(2140, 200, 240, 20, 0x2f365f, 0x00f5d4);
         // Mid vault shelves
-        addPlatform(640, 400, 220, 20, 0x2f365f, 0xff9f43);
-        addPlatform(1960, 400, 220, 20, 0x2f365f, 0xff9f43);
         // Lower vault floor galleries
-        addPlatform(560, 700, 240, 20, 0x222642, 0xffbe0b);
-        addPlatform(2040, 700, 240, 20, 0x222642, 0xffbe0b);
 
         // Side vault bullion alcoves — narrow niches clear of jump chimneys!
-        addPlatform(240, 400, 160, 18, 0x2f365f, 0x00f5d4);
-        addPlatform(2360, 400, 160, 18, 0x2f365f, 0x00f5d4);
-        addPlatform(240, 620, 140, 16, 0x222642, 0xffbe0b);
-        addPlatform(2360, 620, 140, 16, 0x222642, 0xffbe0b);
 
         addRestZone(1300 - vaultHalfW + 175, 684, 160, 110, true);
         addRestZone(1300 + vaultHalfW - 175, 684, 160, 110, true);
@@ -2205,13 +2141,7 @@ export class ArenaBuilder {
         hazardType = 'ocean';
 
         // Register lower vat-decks first so central bridge stanchions seat onto y = 700 where overlapping!
-        addPlatform(690, 700, 620, 48, 0x22383c, 0x2ed573);
-        addPlatform(1910, 700, 620, 48, 0x22383c, 0x2ed573);
-        addPlatform(1300, 604, 680, 48, 0x1e4d3b, 0xffd32a);
 
-        addPlatform(900, 476, 360, 26, 0x1e4d3b, 0x7bed9f);
-        addPlatform(1700, 476, 360, 26, 0x1e4d3b, 0x7bed9f);
-        addPlatform(1300, 348, 400, 24, 0x1e4d3b, 0xffd32a);
 
         const dockL = isGrand4P ? -40 : 80;
         const dockR = isGrand4P ? 2640 : 2520;
@@ -2219,20 +2149,10 @@ export class ArenaBuilder {
         addPlatform(dockR, 612, 420, 44, 0x1b3f34, 0x2ed573);
 
         // Upper vat catwalks — high-altitude alchemical combat!
-        addPlatform(350, 300, 260, 20, 0x1e4d3b, 0x7bed9f);
-        addPlatform(2250, 300, 260, 20, 0x1e4d3b, 0x7bed9f);
-        addPlatform(1300, 220, 300, 24, 0x1e4d3b, 0xffd32a);
 
         // Lower vat-deck galleries — just above the hazard line!
-        addPlatform(500, 860, 220, 20, 0x22383c, 0x2ed573);
-        addPlatform(2100, 860, 220, 20, 0x22383c, 0x2ed573);
-        addPlatform(1300, 900, 260, 18, 0x22383c, 0x7bed9f);
 
         // Side vat access ramps — narrow platforms along the vat walls!
-        addPlatform(100, 680, 160, 20, 0x22383c, 0x2ed573);
-        addPlatform(2500, 680, 160, 20, 0x22383c, 0x2ed573);
-        addPlatform(100, 760, 140, 16, 0x1e4d3b, 0x7bed9f);
-        addPlatform(2520, 760, 140, 16, 0x1e4d3b, 0x7bed9f);
 
         addRestZone(620, 616, 165, 110, true);
         addRestZone(1980, 616, 165, 110, true);
@@ -2313,9 +2233,7 @@ export class ArenaBuilder {
         hazardType = 'abyss';
 
         const shrineMainW = isGrand4P ? 1360 : 1240;
-        addPlatform(360, 596, 440, 44, 0x3b2e5a, 0xff9ff3);
         addPlatform(1300, 656, shrineMainW, 50, 0x3b2e5a, 0xff6b81);
-        addPlatform(2240, 596, 440, 44, 0x3b2e5a, 0xff9ff3);
 
         const outerIsleL = isGrand4P ? -120 : -20;
         const outerIsleR = isGrand4P ? 2720 : 2620;
@@ -2323,20 +2241,10 @@ export class ArenaBuilder {
         addPlatform(outerIsleR, 504, 340, 38, 0x32254f, 0x74f2ff);
 
         // Upper shrine pinnacles — astral high-ground combat!
-        addPlatform(300, 220, 240, 20, 0x32254f, 0x74f2ff);
-        addPlatform(2300, 220, 240, 20, 0x32254f, 0x74f2ff);
-        addPlatform(1300, 160, 260, 20, 0xb33951, 0xffd32a);
 
         // Lower sky-isle galleries — under-shrine vaults!
-        addPlatform(500, 780, 220, 20, 0x3b2e5a, 0xff9ff3);
-        addPlatform(2100, 780, 220, 20, 0x3b2e5a, 0xff9ff3);
-        addPlatform(1300, 840, 260, 18, 0x3b2e5a, 0x74f2ff);
 
         // Side shrine approach ramps — narrow astral paths along the edges!
-        addPlatform(100, 520, 160, 20, 0x32254f, 0x74f2ff);
-        addPlatform(2500, 520, 160, 20, 0x32254f, 0x74f2ff);
-        addPlatform(100, 660, 140, 18, 0x3b2e5a, 0xff9ff3);
-        addPlatform(2520, 660, 140, 18, 0x3b2e5a, 0xff9ff3);
 
         addRestZone(360, 514, 165, 110, true);
         addRestZone(2240, 514, 165, 110, true);
@@ -2345,10 +2253,6 @@ export class ArenaBuilder {
         addRestZone(100, 580, 130, 90, true);
         addRestZone(2500, 580, 130, 90, true);
 
-        addPlatform(950, 528, 340, 26, 0xb33951, 0xffd32a);
-        addPlatform(1650, 528, 340, 26, 0xb33951, 0xffd32a);
-        addPlatform(1300, 404, 420, 26, 0xb33951, 0xff9ff3);
-        addPlatform(1300, 280, 320, 24, 0xb33951, 0x74f2ff);
 
         addDeco('deco_torii_gate', 360, 504, 0.98, 2.4).setAlpha(0.88);
         addDeco('deco_torii_gate', 2240, 504, 0.98, 2.4).setAlpha(0.88);
@@ -2426,19 +2330,10 @@ export class ArenaBuilder {
         hazardType = 'lava';
 
         // Tier 0: Colossal Central Colosseum Floor (2080px) + Flanking Reliquary Bastions (3280px total span!)
-        addPlatform(1300, 708, 2080, 58, 0x2c1638, 0xff3f34);
-        addPlatform(20, 620, 480, 46, 0x351a45, 0xffbe0b);
-        addPlatform(2580, 620, 480, 46, 0x351a45, 0xffbe0b);
 
         // Tier 1: Flanking Shield-Conduit Decks (dy=128px) + Outer Sovereign Sky-Walks
-        addPlatform(820, 580, 420, 28, 0x3d1e4d, 0xffbe0b);
-        addPlatform(1780, 580, 420, 28, 0x3d1e4d, 0xffbe0b);
-        addPlatform(340, 488, 340, 26, 0x3d1e4d, 0x74f2ff);
-        addPlatform(2260, 488, 340, 26, 0x3d1e4d, 0x74f2ff);
 
         // Tier 2 & Tier 3: High Sovereign Command Archway + Supreme Astral Crown Span!
-        addPlatform(1300, 448, 520, 28, 0x47225c, 0x00d2d3, 0.06, 0, true);
-        addPlatform(1300, 312, 380, 24, 0x4f2666, 0xffd32a);
 
         // Lore Architectural Props: Sovereign's Throne Dais + Twin Astral Conduit Obelisks!
         if (this.scene.textures.exists('prop_astral_throne')) {
@@ -2485,18 +2380,8 @@ export class ArenaBuilder {
         );
 
         // Upper crown spans + lower dungeon galleries inside existing colosseum bounds!
-        addPlatform(300, 200, 240, 20, 0x3d1e4d, 0xffbe0b);
-        addPlatform(2740, 200, 240, 20, 0x3d1e4d, 0xffbe0b);
-        addPlatform(1300, 140, 300, 20, 0x4f2666, 0xffd32a);
-        addPlatform(400, 800, 220, 20, 0x2c1638, 0xff3f34);
-        addPlatform(2200, 800, 220, 20, 0x2c1638, 0xff3f34);
-        addPlatform(1300, 860, 260, 18, 0x2c1638, 0x74f2ff);
 
         // Side colosseum approach ramps — sovereign access paths along the outer walls!
-        addPlatform(100, 560, 160, 20, 0x351a45, 0xffbe0b);
-        addPlatform(2700, 560, 160, 20, 0x351a45, 0xffbe0b);
-        addPlatform(100, 700, 140, 16, 0x2c1638, 0xff3f34);
-        addPlatform(2720, 700, 140, 16, 0x2c1638, 0xff3f34);
 
         addRestZone(480, 622, 180, 110, true);
         addRestZone(2120, 622, 180, 110, true);
@@ -2546,35 +2431,14 @@ export class ArenaBuilder {
         bounds = { minX: 0, maxX: 2600, minY: 0, maxY: 900 };
 
         // Enclosed ceiling + floor + side walls (all solid, no fall-off!)
-        addPlatform(1300, 30, 2600, 60, 0x1a254a, 0x74f2ff, 0.15);   // ceiling
-        addPlatform(1300, 870, 2600, 60, 0x1a254a, 0x74f2ff, 0.15);   // floor
-        addPlatform(30, 450, 60, 900, 0x1a254a, 0x74f2ff, 0.15);     // left wall
-        addPlatform(2570, 450, 60, 900, 0x1a254a, 0x74f2ff, 0.15);   // right wall
 
         // Wide-spaced interior platforms for aerial combat — Main tier!
-        addPlatform(650, 560, 420, 30, 0x2a3a5a, 0x48dbfb);
-        addPlatform(1950, 560, 420, 30, 0x2a3a5a, 0x48dbfb);
-        addPlatform(1300, 420, 360, 26, 0x2a3a5a, 0x74f2ff);
-        addPlatform(1300, 280, 240, 24, 0x3a4a6a, 0x00f5d4);
 
         // Upper celestial terraces — more vertical combat layers!
-        addPlatform(400, 200, 300, 24, 0x3a4a6a, 0x00f5d4);
-        addPlatform(2200, 200, 300, 24, 0x3a4a6a, 0x00f5d4);
-        addPlatform(500, 340, 260, 22, 0x2a3a5a, 0x48dbfb);
-        addPlatform(2100, 340, 260, 22, 0x2a3a5a, 0x48dbfb);
-        addPlatform(1300, 120, 200, 20, 0x4a5a6a, 0x74f2ff);
 
         // Lower celestial galleries — under-deck combat!
-        addPlatform(450, 720, 320, 26, 0x2a3a5a, 0x48dbfb);
-        addPlatform(2150, 720, 320, 26, 0x2a3a5a, 0x48dbfb);
-        addPlatform(700, 790, 240, 22, 0x3a4a6a, 0x00f5d4);
-        addPlatform(1900, 790, 240, 22, 0x3a4a6a, 0x00f5d4);
 
         // Side enclosed terraces — narrow celestial ledges along the sealed walls!
-        addPlatform(100, 400, 160, 20, 0x2a3a5a, 0x00f5d4);
-        addPlatform(2500, 400, 160, 20, 0x2a3a5a, 0x00f5d4);
-        addPlatform(100, 560, 140, 18, 0x3a4a6a, 0x48dbfb);
-        addPlatform(2520, 560, 140, 18, 0x3a4a6a, 0x48dbfb);
 
         // Moving platforms: slow celestial drift across multiple tiers!
         addMovingPlatform(
@@ -2644,27 +2508,10 @@ export class ArenaBuilder {
         bounds = { minX: -400, maxX: 3000, minY: -200, maxY: 1300 };
 
         // Wide-spaced floating rock platforms — Main tier!
-        addPlatform(1300, 720, 600, 40, 0x2d2a3e, 0x00f5d4);
-        addPlatform(400, 560, 340, 36, 0x2d2a3e, 0x48dbfb);
-        addPlatform(2200, 560, 340, 36, 0x2d2a3e, 0x48dbfb);
-        addPlatform(600, 400, 280, 30, 0x3d3a4e, 0x74f2ff);
-        addPlatform(2000, 400, 280, 30, 0x3d3a4e, 0x74f2ff);
-        addPlatform(1300, 260, 400, 28, 0x3d3a4e, 0x00f5d4);
 
         // Upper stratosphere rock fragments — high-altitude combat!
-        addPlatform(300, 120, 260, 24, 0x3d3a4e, 0x74f2ff);
-        addPlatform(2300, 120, 260, 24, 0x3d3a4e, 0x74f2ff);
-        addPlatform(500, 80, 200, 20, 0x4d4a5e, 0x00f5d4);
-        addPlatform(2100, 80, 200, 20, 0x4d4a5e, 0x00f5d4);
-        addPlatform(1300, 40, 240, 18, 0x4d4a5e, 0x74f2ff);
 
         // Mid-drift rock shelves — vertical layering!
-        addPlatform(200, 300, 240, 22, 0x2d2a3e, 0x48dbfb);
-        addPlatform(2400, 300, 240, 22, 0x2d2a3e, 0x48dbfb);
-        addPlatform(800, 450, 280, 24, 0x3d3a4e, 0x74f2ff);
-        addPlatform(1800, 450, 280, 24, 0x3d3a4e, 0x74f2ff);
-        addPlatform(350, 620, 260, 22, 0x2d2a3e, 0x48dbfb);
-        addPlatform(2250, 620, 260, 22, 0x2d2a3e, 0x48dbfb);
 
         // Slowly drifting moving platforms between isles!
         addMovingPlatform(
@@ -2699,10 +2546,6 @@ export class ArenaBuilder {
         );
 
         // Side floating rock spires — narrow orbital fragments along the edges!
-        addPlatform(100, 400, 160, 20, 0x2d2a3e, 0x48dbfb);
-        addPlatform(2600, 400, 160, 20, 0x2d2a3e, 0x48dbfb);
-        addPlatform(100, 560, 140, 16, 0x3d3a4e, 0x74f2ff);
-        addPlatform(2620, 560, 140, 16, 0x3d3a4e, 0x74f2ff);
 
         addRestZone(500, 520, 160, 90, true);
         addRestZone(2100, 520, 160, 90, true);
@@ -2739,34 +2582,14 @@ export class ArenaBuilder {
         bounds = { minX: -200, maxX: 2800, minY: 0, maxY: 1200 };
 
         // Central clockwork main gear platform!
-        addPlatform(1300, 640, 700, 50, 0x3a2e1e, 0xfacc15, 0.08);
 
         // Gear-tooth platforms around the central gear!
-        addPlatform(500, 760, 300, 28, 0x3a2e1e, 0xd97706);
-        addPlatform(2100, 760, 300, 28, 0x3a2e1e, 0xd97706);
-        addPlatform(300, 600, 240, 24, 0x3a2e1e, 0xb45309);
-        addPlatform(2300, 600, 240, 24, 0x3a2e1e, 0xb45309);
-        addPlatform(1300, 460, 320, 26, 0x4a3828, 0xfacc15);
-        addPlatform(1300, 320, 240, 22, 0x4a3828, 0xd97706);
 
         // Upper gear-tooth spires — high-altitude clockwork combat!
-        addPlatform(400, 180, 260, 24, 0x4a3828, 0xfacc15);
-        addPlatform(2200, 180, 260, 24, 0x4a3828, 0xfacc15);
-        addPlatform(200, 260, 200, 20, 0x3a2e1e, 0xb45309);
-        addPlatform(2400, 260, 200, 20, 0x3a2e1e, 0xb45309);
-        addPlatform(1300, 120, 220, 18, 0x5a4838, 0xd97706);
 
         // Lower piston galleries — under-deck mechanical combat!
-        addPlatform(400, 820, 280, 24, 0x3a2e1e, 0xd97706);
-        addPlatform(2200, 820, 280, 24, 0x3a2e1e, 0xd97706);
-        addPlatform(700, 900, 220, 20, 0x4a3828, 0xb45309);
-        addPlatform(1900, 900, 220, 20, 0x4a3828, 0xb45309);
 
         // Side gear-wall platforms — narrow mechanical ledges along the spire walls!
-        addPlatform(100, 600, 160, 20, 0x3a2e1e, 0xb45309);
-        addPlatform(2600, 600, 160, 20, 0x3a2e1e, 0xb45309);
-        addPlatform(100, 720, 140, 16, 0x4a3828, 0xd97706);
-        addPlatform(2620, 720, 140, 16, 0x4a3828, 0xd97706);
 
         // Piston-driven moving platforms — horizontal!
         addMovingPlatform(
@@ -2837,40 +2660,14 @@ export class ArenaBuilder {
         bounds = { minX: -300, maxX: 2900, minY: -100, maxY: 1300 };
 
         // Massive stone platforms with wide gaps — Main tier!
-        addPlatform(1300, 740, 800, 52, 0x3d342c, 0xffd32a, 0.06);
-        addPlatform(300, 620, 360, 38, 0x3d342c, 0xb8860b);
-        addPlatform(2300, 620, 360, 38, 0x3d342c, 0xb8860b);
-        addPlatform(200, 460, 280, 32, 0x4d443c, 0x8b7355);
-        addPlatform(2400, 460, 280, 32, 0x4d443c, 0x8b7355);
-        addPlatform(1300, 340, 400, 28, 0x4d443c, 0xffd32a);
-        addPlatform(1300, 220, 280, 24, 0x5d544c, 0xf4a460);
 
         // Upper ruin monoliths — high-altitude stone combat!
-        addPlatform(150, 80, 240, 24, 0x5d544c, 0xf4a460);
-        addPlatform(2550, 80, 240, 24, 0x5d544c, 0xf4a460);
-        addPlatform(350, 160, 200, 20, 0x4d443c, 0x8b7355);
-        addPlatform(2250, 160, 200, 20, 0x4d443c, 0x8b7355);
-        addPlatform(1300, 100, 260, 18, 0x5d544c, 0xffd32a);
 
         // Mid-ruin stone shelves — vertical layering!
-        addPlatform(100, 300, 220, 22, 0x4d443c, 0x8b7355);
-        addPlatform(2500, 300, 220, 22, 0x4d443c, 0x8b7355);
-        addPlatform(600, 380, 240, 24, 0x3d342c, 0xb8860b);
-        addPlatform(2000, 380, 240, 24, 0x3d342c, 0xb8860b);
-        addPlatform(250, 520, 200, 20, 0x4d443c, 0x8b7355);
-        addPlatform(2450, 520, 200, 20, 0x4d443c, 0x8b7355);
 
         // Lower ruin foundations — under-deck combat!
-        addPlatform(400, 850, 280, 24, 0x3d342c, 0xb8860b);
-        addPlatform(2200, 850, 280, 24, 0x3d342c, 0xb8860b);
-        addPlatform(700, 920, 220, 20, 0x4d443c, 0x8b7355);
-        addPlatform(1900, 920, 220, 20, 0x4d443c, 0x8b7355);
 
         // Side ruin wall niches — narrow stone alcoves along the ruin edges!
-        addPlatform(100, 500, 160, 20, 0x4d443c, 0x8b7355);
-        addPlatform(2600, 500, 160, 20, 0x4d443c, 0x8b7355);
-        addPlatform(100, 660, 140, 16, 0x3d342c, 0xb8860b);
-        addPlatform(2620, 660, 140, 16, 0x3d342c, 0xb8860b);
 
         // Ruin stone elevators — vertical transit through the tiers!
         addMovingPlatform(
@@ -2940,40 +2737,14 @@ export class ArenaBuilder {
         bounds = { minX: -400, maxX: 3000, minY: -200, maxY: 1400 };
 
         // Lunar regolith platforms with huge spacing for low-gravity combat!
-        addPlatform(1300, 780, 700, 44, 0x2e2e38, 0x48dbfb, 0.04);
-        addPlatform(350, 640, 320, 34, 0x2e2e38, 0x74f2ff);
-        addPlatform(2250, 640, 320, 34, 0x2e2e38, 0x74f2ff);
-        addPlatform(150, 500, 240, 28, 0x3e3e48, 0xbae6fd);
-        addPlatform(2450, 500, 240, 28, 0x3e3e48, 0xbae6fd);
-        addPlatform(1300, 360, 360, 26, 0x3e3e48, 0x48dbfb);
-        addPlatform(1300, 240, 260, 22, 0x4e4e58, 0x00f5d4);
 
         // Upper lunar highlands — high-altitude low-gravity combat!
-        addPlatform(100, 80, 220, 22, 0x4e4e58, 0x00f5d4);
-        addPlatform(2500, 80, 220, 22, 0x4e4e58, 0x00f5d4);
-        addPlatform(300, 160, 180, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(2300, 160, 180, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(1300, 100, 220, 18, 0x4e4e58, 0x48dbfb);
 
         // Mid-lunar regolith shelves — vertical layering!
-        addPlatform(80, 300, 200, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(2420, 300, 200, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(500, 380, 240, 22, 0x2e2e38, 0x74f2ff);
-        addPlatform(2100, 380, 240, 22, 0x2e2e38, 0x74f2ff);
-        addPlatform(200, 550, 180, 18, 0x3e3e48, 0xbae6fd);
-        addPlatform(2320, 550, 180, 18, 0x3e3e48, 0xbae6fd);
 
         // Lower lunar crater floor — under-deck combat!
-        addPlatform(400, 900, 280, 24, 0x2e2e38, 0x74f2ff);
-        addPlatform(2200, 900, 280, 24, 0x2e2e38, 0x74f2ff);
-        addPlatform(700, 980, 200, 18, 0x3e3e48, 0xbae6fd);
-        addPlatform(1900, 980, 200, 18, 0x3e3e48, 0xbae6fd);
 
         // Side lunar rim niches — narrow low-gravity alcoves along the crater walls!
-        addPlatform(100, 600, 160, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(2600, 600, 160, 20, 0x3e3e48, 0xbae6fd);
-        addPlatform(100, 720, 140, 16, 0x2e2e38, 0x74f2ff);
-        addPlatform(2620, 720, 140, 16, 0x2e2e38, 0x74f2ff);
 
         // Drifting lunar debris platforms — horizontal!
         addMovingPlatform(
@@ -3043,40 +2814,14 @@ export class ArenaBuilder {
         bounds = { minX: -200, maxX: 2800, minY: 0, maxY: 1200 };
 
         // Plasma-hot platforms over solar corona — Main tier!
-        addPlatform(1300, 720, 700, 44, 0x2e1204, 0xff5e00, 0.05);
-        addPlatform(400, 600, 300, 28, 0x3e1a08, 0xff9f1a);
-        addPlatform(2200, 600, 300, 28, 0x3e1a08, 0xff9f1a);
-        addPlatform(200, 460, 260, 24, 0x4e240c, 0xffbe0b);
-        addPlatform(2400, 460, 260, 24, 0x4e240c, 0xffbe0b);
-        addPlatform(1300, 340, 340, 26, 0x4e240c, 0xffd32a);
-        addPlatform(1300, 220, 240, 22, 0x5e2e10, 0xff5e00);
 
         // Upper solar prominence arches — high-altitude plasma combat!
-        addPlatform(150, 80, 220, 22, 0x5e2e10, 0xff5e00);
-        addPlatform(2450, 80, 220, 22, 0x5e2e10, 0xff5e00);
-        addPlatform(350, 160, 180, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(2150, 160, 180, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(1300, 100, 220, 18, 0x5e2e10, 0xffd32a);
 
         // Mid-solar plasma shelves — vertical layering!
-        addPlatform(80, 300, 200, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(2420, 300, 200, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(500, 380, 240, 22, 0x2e1204, 0xff5e00);
-        addPlatform(2100, 380, 240, 22, 0x2e1204, 0xff5e00);
-        addPlatform(200, 520, 180, 18, 0x4e240c, 0xffbe0b);
-        addPlatform(2320, 520, 180, 18, 0x4e240c, 0xffbe0b);
 
         // Lower solar convection cells — under-deck combat!
-        addPlatform(400, 850, 280, 24, 0x2e1204, 0xff5e00);
-        addPlatform(2200, 850, 280, 24, 0x2e1204, 0xff5e00);
-        addPlatform(700, 930, 200, 18, 0x3e1a08, 0xff9f1a);
-        addPlatform(1900, 930, 200, 18, 0x3e1a08, 0xff9f1a);
 
         // Side solar prominence flares — narrow plasma ledges along the edges!
-        addPlatform(100, 560, 160, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(2600, 560, 160, 20, 0x4e240c, 0xffbe0b);
-        addPlatform(100, 720, 140, 16, 0x2e1204, 0xff5e00);
-        addPlatform(2620, 720, 140, 16, 0x2e1204, 0xff5e00);
 
         // Moving plasma stream platforms — horizontal!
         addMovingPlatform(
@@ -3147,43 +2892,16 @@ export class ArenaBuilder {
         bounds = { minX: 0, maxX: 2600, minY: 0, maxY: 900 };
 
         // Enclosed station walls!
-        addPlatform(1300, 30, 2600, 50, 0x12182a, 0x70e1f5, 0.1);
-        addPlatform(1300, 870, 2600, 50, 0x12182a, 0x70e1f5, 0.1);
-        addPlatform(30, 450, 50, 900, 0x12182a, 0x70e1f5, 0.1);
-        addPlatform(2570, 450, 50, 900, 0x12182a, 0x70e1f5, 0.1);
 
         // Modular habitat deck sections — Main tier!
-        addPlatform(650, 540, 400, 30, 0x1e2a3a, 0x48dbfb);
-        addPlatform(1950, 540, 400, 30, 0x1e2a3a, 0x48dbfb);
-        addPlatform(1300, 400, 340, 26, 0x1e2a3a, 0x70e1f5);
-        addPlatform(1300, 260, 260, 24, 0x2e3a4a, 0x00f5d4);
 
         // Upper orbital deck rings — high-altitude zero-g combat!
-        addPlatform(200, 100, 200, 20, 0x2e3a4a, 0x00f5d4);
-        addPlatform(2200, 100, 200, 20, 0x2e3a4a, 0x00f5d4);
-        addPlatform(400, 180, 160, 18, 0x1e2a3a, 0x48dbfb);
-        addPlatform(2000, 180, 160, 18, 0x1e2a3a, 0x48dbfb);
-        addPlatform(1300, 120, 220, 16, 0x2e3a4a, 0x70e1f5);
 
         // Mid-station module shelves — vertical layering!
-        addPlatform(100, 300, 180, 18, 0x1e2a3a, 0x48dbfb);
-        addPlatform(2320, 300, 180, 18, 0x1e2a3a, 0x48dbfb);
-        addPlatform(500, 380, 220, 20, 0x2e3a4a, 0x00f5d4);
-        addPlatform(2100, 380, 220, 20, 0x2e3a4a, 0x00f5d4);
-        addPlatform(200, 500, 160, 16, 0x1e2a3a, 0x48dbfb);
-        addPlatform(2240, 500, 160, 16, 0x1e2a3a, 0x48dbfb);
 
         // Lower station under-deck — zero-g maintenance!
-        addPlatform(400, 720, 240, 22, 0x1e2a3a, 0x48dbfb);
-        addPlatform(2200, 720, 240, 22, 0x1e2a3a, 0x48dbfb);
-        addPlatform(700, 800, 180, 16, 0x2e3a4a, 0x00f5d4);
-        addPlatform(1900, 800, 180, 16, 0x2e3a4a, 0x00f5d4);
 
         // Side void module niches — narrow orbital alcoves along the station walls!
-        addPlatform(100, 400, 160, 20, 0x1e2a3a, 0x00f5d4);
-        addPlatform(2500, 400, 160, 20, 0x1e2a3a, 0x00f5d4);
-        addPlatform(100, 560, 140, 16, 0x2e3a4a, 0x48dbfb);
-        addPlatform(2520, 560, 140, 16, 0x2e3a4a, 0x48dbfb);
 
         // Zero-g drifting habitat modules — horizontal!
         addMovingPlatform(
@@ -3253,40 +2971,14 @@ export class ArenaBuilder {
         bounds = { minX: -200, maxX: 2800, minY: 0, maxY: 1200 };
 
         // Obsidian platforms over molten core — Main tier!
-        addPlatform(1300, 740, 800, 52, 0x22161a, 0xff9f43, 0.06);
-        addPlatform(350, 620, 320, 32, 0x2a1c1e, 0xd97706);
-        addPlatform(2250, 620, 320, 32, 0x2a1c1e, 0xd97706);
-        addPlatform(150, 480, 260, 26, 0x3a221e, 0xff5e00);
-        addPlatform(2450, 480, 260, 26, 0x3a221e, 0xff5e00);
-        addPlatform(1300, 360, 380, 26, 0x3a221e, 0xff9f43);
-        addPlatform(1300, 240, 280, 22, 0x4a2c1e, 0xffd32a);
 
         // Upper mantle obsidian ledges — high-altitude magma combat!
-        addPlatform(100, 80, 200, 20, 0x4a2c1e, 0xffd32a);
-        addPlatform(2500, 80, 200, 20, 0x4a2c1e, 0xffd32a);
-        addPlatform(300, 160, 160, 18, 0x3a221e, 0xff5e00);
-        addPlatform(2300, 160, 160, 18, 0x3a221e, 0xff5e00);
-        addPlatform(1300, 100, 220, 16, 0x4a2c1e, 0xff9f43);
 
         // Mid-mantle magma shelves — vertical layering!
-        addPlatform(80, 300, 180, 18, 0x3a221e, 0xff5e00);
-        addPlatform(2440, 300, 180, 18, 0x3a221e, 0xff5e00);
-        addPlatform(500, 380, 220, 20, 0x22161a, 0xff9f43);
-        addPlatform(2100, 380, 220, 20, 0x22161a, 0xff9f43);
-        addPlatform(180, 520, 160, 16, 0x3a221e, 0xff5e00);
-        addPlatform(2360, 520, 160, 16, 0x3a221e, 0xff5e00);
 
         // Lower mantle magma pools — under-deck combat!
-        addPlatform(400, 860, 260, 24, 0x22161a, 0xff9f43);
-        addPlatform(2200, 860, 260, 24, 0x22161a, 0xff9f43);
-        addPlatform(700, 940, 180, 18, 0x2a1c1e, 0xd97706);
-        addPlatform(1900, 940, 180, 18, 0x2a1c1e, 0xd97706);
 
         // Side mantle wall niches — narrow obsidian alcoves along the core walls!
-        addPlatform(100, 560, 160, 20, 0x3a221e, 0xff5e00);
-        addPlatform(2600, 560, 160, 20, 0x3a221e, 0xff5e00);
-        addPlatform(100, 720, 140, 16, 0x22161a, 0xff9f43);
-        addPlatform(2620, 720, 140, 16, 0x22161a, 0xff9f43);
 
         // Magma-flow moving platforms — horizontal!
         addMovingPlatform(
@@ -3356,40 +3048,14 @@ export class ArenaBuilder {
         bounds = { minX: -300, maxX: 2900, minY: -100, maxY: 1300 };
 
         // Ice platforms with low friction — Main tier!
-        addPlatform(1300, 760, 800, 44, 0x1e2a3a, 0xbae6fd, 0.02);
-        addPlatform(350, 640, 340, 30, 0x2a3a4a, 0x74f2ff);
-        addPlatform(2250, 640, 340, 30, 0x2a3a4a, 0x74f2ff);
-        addPlatform(200, 500, 280, 26, 0x3a4a5a, 0x48dbfb);
-        addPlatform(2400, 500, 280, 26, 0x3a4a5a, 0x48dbfb);
-        addPlatform(1300, 360, 400, 26, 0x3a4a5a, 0xbae6fd);
-        addPlatform(1300, 240, 300, 22, 0x4a5a6a, 0x00f5d4);
 
         // Upper glacier spires — high-altitude ice combat!
-        addPlatform(100, 80, 200, 20, 0x4a5a6a, 0x00f5d4);
-        addPlatform(2500, 80, 200, 20, 0x4a5a6a, 0x00f5d4);
-        addPlatform(300, 160, 160, 18, 0x3a4a5a, 0x48dbfb);
-        addPlatform(2300, 160, 160, 18, 0x3a4a5a, 0x48dbfb);
-        addPlatform(1300, 100, 220, 16, 0x4a5a6a, 0xbae6fd);
 
         // Mid-glacier ice shelves — vertical layering!
-        addPlatform(80, 300, 180, 18, 0x3a4a5a, 0x48dbfb);
-        addPlatform(2440, 300, 180, 18, 0x3a4a5a, 0x48dbfb);
-        addPlatform(500, 380, 220, 20, 0x2a3a4a, 0x74f2ff);
-        addPlatform(2100, 380, 220, 20, 0x2a3a4a, 0x74f2ff);
-        addPlatform(180, 520, 160, 16, 0x3a4a5a, 0x48dbfb);
-        addPlatform(2360, 520, 160, 16, 0x3a4a5a, 0x48dbfb);
 
         // Lower glacier calving zones — under-deck combat!
-        addPlatform(400, 880, 260, 24, 0x1e2a3a, 0xbae6fd);
-        addPlatform(2200, 880, 260, 24, 0x1e2a3a, 0xbae6fd);
-        addPlatform(700, 960, 180, 18, 0x3a4a5a, 0x48dbfb);
-        addPlatform(1900, 960, 180, 18, 0x3a4a5a, 0x48dbfb);
 
         // Side glacier wall niches — narrow ice alcoves along the peak walls!
-        addPlatform(100, 600, 160, 20, 0x3a4a5a, 0x48dbfb);
-        addPlatform(2600, 600, 160, 20, 0x3a4a5a, 0x48dbfb);
-        addPlatform(100, 740, 140, 16, 0x1e2a3a, 0xbae6fd);
-        addPlatform(2620, 740, 140, 16, 0x1e2a3a, 0xbae6fd);
 
         // Drifting ice floe platforms — horizontal!
         addMovingPlatform(
@@ -3459,42 +3125,16 @@ export class ArenaBuilder {
         bounds = { minX: -200, maxX: 2800, minY: 0, maxY: 1200 };
 
         // Main highway lanes — wide elevated decks with guardrail barriers!
-        addPlatform(1300, 720, 900, 52, 0x1e1e2e, 0x00f5d4, 0.03);
-        addPlatform(1300, 600, 400, 28, 0x2e2e3e, 0x48dbfb);
-        addPlatform(1300, 480, 400, 28, 0x2e2e3e, 0x48dbfb);
 
         // Exit ramp overpasses at varying heights!
-        addPlatform(400, 560, 320, 26, 0x2e2e3e, 0x74f2ff);
-        addPlatform(2200, 560, 320, 26, 0x2e2e3e, 0x74f2ff);
-        addPlatform(200, 420, 260, 24, 0x3e3e4e, 0x00f5d4);
-        addPlatform(2400, 420, 260, 24, 0x3e3e4e, 0x00f5d4);
 
         // Upper neon overpass lanes — high-altitude expressway combat!
-        addPlatform(150, 100, 200, 20, 0x3e3e4e, 0x00f5d4);
-        addPlatform(2450, 100, 200, 20, 0x3e3e4e, 0x00f5d4);
-        addPlatform(350, 180, 160, 18, 0x2e2e3e, 0x48dbfb);
-        addPlatform(2150, 180, 160, 18, 0x2e2e3e, 0x48dbfb);
-        addPlatform(1300, 120, 220, 16, 0x3e3e4e, 0x74f2ff);
 
         // Mid-highway ramp shelves — vertical layering!
-        addPlatform(80, 300, 180, 18, 0x2e2e3e, 0x48dbfb);
-        addPlatform(2420, 300, 180, 18, 0x2e2e3e, 0x48dbfb);
-        addPlatform(500, 380, 220, 20, 0x3e3e4e, 0x00f5d4);
-        addPlatform(2100, 380, 220, 20, 0x3e3e4e, 0x00f5d4);
-        addPlatform(200, 520, 160, 16, 0x2e2e3e, 0x48dbfb);
-        addPlatform(2320, 520, 160, 16, 0x2e2e3e, 0x48dbfb);
 
         // Lower highway service lanes — under-deck combat!
-        addPlatform(400, 860, 260, 24, 0x1e1e2e, 0x00f5d4);
-        addPlatform(2200, 860, 260, 24, 0x1e1e2e, 0x00f5d4);
-        addPlatform(700, 940, 180, 18, 0x2e2e3e, 0x48dbfb);
-        addPlatform(1900, 940, 180, 18, 0x2e2e3e, 0x48dbfb);
 
         // Side highway shoulder lanes — narrow express alcoves along the road edges!
-        addPlatform(100, 600, 160, 20, 0x2e2e3e, 0x48dbfb);
-        addPlatform(2600, 600, 160, 20, 0x2e2e3e, 0x48dbfb);
-        addPlatform(100, 740, 140, 16, 0x1e1e2e, 0x00f5d4);
-        addPlatform(2620, 740, 140, 16, 0x1e1e2e, 0x00f5d4);
 
         // Express lane overpass — fastest moving platform!
         addMovingPlatform(

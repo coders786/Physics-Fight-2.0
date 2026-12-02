@@ -88,12 +88,16 @@ function report(id: keyof typeof ARENA_LAYOUTS) {
 /**
  * Stages over the 5-7 primary-deck budget ("strictly between 4 and 8").
  *
- * 16 of 18. The two that already pass are the ones the brief specifies as
- * blueprints: `void_station` at 6 primary decks and `ocean_boat` at 7. `lava_pit`
- * sits at exactly 8, which fails the strict upper bound by one deck.
+ * 15 of 18. The three that already pass are the ones the brief specifies as
+ * blueprints -- `void_station` at 6 primary decks and `ocean_boat` at 7 -- plus
+ * `lava_pit`, which the geometry/dressing split moved into budget: the hand-written
+ * table had listed its central breakable bridge (1300,556,520,28) as non-destructible
+ * while the builder code always built it destructible, inflating its walkable-deck
+ * count to 8. The transpiled table is faithful to the code, so the bridge no longer
+ * counts and lava_pit sits at 7.
  */
 const WORKLIST_DECK_COUNT: string[] = ARENA_LAYOUT_LIST.filter(
-  (l) => l.id !== 'void_station' && l.id !== 'ocean_boat'
+  (l) => l.id !== 'void_station' && l.id !== 'ocean_boat' && l.id !== 'lava_pit'
 ).map((l) => l.id);
 
 /** Open stages below the 1300px world-height floor. */
@@ -621,8 +625,8 @@ describe('Phase C2 schema — platform kinds and art direction', () => {
   it('no arena declares a platform kind the engine cannot build', () => {
     for (const l of ARENA_LAYOUT_LIST) {
       l.platforms.forEach((p, i) => {
-        const kind = p[6];
-        if (kind === undefined) return; // 6-tuple: implicitly 'solid'
+        const kind = p[10]; // kind moved to slot 11 when colour/mode/restitution took 7-10
+        if (kind === undefined) return; // implicitly 'solid'
         expect(PLATFORM_KINDS.includes(kind), `${l.id}#${i} unknown kind ${kind}`).toBe(true);
         expect(
           UNIMPLEMENTED_PLATFORM_KINDS.includes(kind),
@@ -632,20 +636,33 @@ describe('Phase C2 schema — platform kinds and art direction', () => {
     }
   });
 
-  it('every shipped tuple is still a plain 6-tuple', () => {
-    // Proves the growth was backward compatible in fact, not just in type: nothing has
-    // started declaring kinds yet, so all 18 arenas build exactly as before.
+  it('every shipped tuple carries geometry first and declares no kind', () => {
+    // The geometry/dressing split transpiled the legacy addPlatform colours, mode tags
+    // and restitution into slots 7-10, so tuples are now 8-11 long; what must NOT change
+    // is that geometry keeps the first six slots and nothing declares a platform kind
+    // yet -- a kind with no builder path would be silently ignored.
     for (const l of ARENA_LAYOUT_LIST) {
       for (const p of l.platforms) {
-        expect(p.length, `${l.id} tuple grew unexpectedly`).toBe(6);
+        expect(p.length, `${l.id} tuple shorter than the six geometry slots`).toBeGreaterThanOrEqual(6);
+        expect(p.length, `${l.id} tuple longer than colour+mode+rest+kind`).toBeLessThanOrEqual(11);
+        for (const v of p.slice(0, 4)) {
+          expect(Number.isFinite(v), `${l.id} non-finite geometry ${p}`).toBe(true);
+        }
+        expect(p[10], `${l.id} declares kind ${p[10]} with no builder path`).toBeUndefined();
+        if (p.length > 6) {
+          expect(typeof p[6], `${l.id} slot 7 must be a fill hex`).toBe('number');
+          expect(typeof p[7], `${l.id} slot 8 must be a trim hex`).toBe('number');
+        }
       }
     }
   });
 
   it('toPlatformRect ignores the kind slot entirely', () => {
     const six = [1300, 600, 400, 40, 0, false] as const;
-    const seven = [1300, 600, 400, 40, 0, false, 'oneWay'] as const;
-    expect(toPlatformRect([...six])).toEqual(toPlatformRect([...seven]));
+    const fullTail = [
+      1300, 600, 400, 40, 0, false, 0x2c3359, 0xffd32a, 'both', 0.06, 'oneWay',
+    ] as const;
+    expect(toPlatformRect([...six])).toEqual(toPlatformRect([...fullTail]));
   });
 
   it('bounds derivation ignores the kind slot entirely', () => {
