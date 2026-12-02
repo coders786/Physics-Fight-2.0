@@ -659,14 +659,16 @@ describe('shading is applied once, from one place', () => {
     expect(end, 'the shared shading call must terminate the chain').toBeGreaterThan(start);
     const body = lines.slice(start, end);
 
-    const BR = /(?:if|else if) \(hat === '([a-z_0-9]+)'\)/;
+    // A real branch opener, not the `if (hat === 'none') return null;` early return in
+    // `getHatTexture`: that line matches a loose pattern and used to be counted as a
+    // twelfth branch when the chain lived inside `getHatTexture`.
+    const BR = /(?:if|else if) \(hat === '([a-z_0-9]+)'\) \{/;
     const marks = body
       .map((l, i) => ({ i, m: l.match(BR) }))
       .filter((e): e is { i: number; m: RegExpMatchArray } => e.m !== null);
-    // All 30 registry hats minus the 18 that fall through to `drawHyperStylizedHat`:
-    // twelve branches, `none` among them (it draws nothing, but it is still a branch and
-    // still has to leave the canvas state balanced).
-    expect(marks.length).toBe(HATS.length - 18);
+    // All 30 registry hats minus the 18 that fall through to `drawHyperStylizedHat` and
+    // minus `none`, which bakes no texture at all: eleven branches.
+    expect(marks.length).toBe(HATS.length - 19);
 
     for (let k = 0; k < marks.length; k++) {
       const from = marks[k]!.i;
