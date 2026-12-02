@@ -6,6 +6,39 @@ import { HD_SCALE, packProceduralCanvas } from '../gfx/ProceduralTextures';
 import { ensureStagePlatformSupportPack } from '../gfx/VectorPixelLayerArt';
 import { ArenaId } from '../types';
 import { JuiceManager } from './JuiceManager';
+import {
+  correctedAnchor,
+  correctedAnchorList,
+  correctedPlatformY,
+} from './ArenaRepairs';
+import {
+  BREAKABLE_REBUILD_MS,
+  BREAKABLE_TELEGRAPH_MS,
+  CHAIN_MAX_SWAY_RAD,
+  SEESAW_MAX_TILT_RAD,
+} from './StagePhysics';
+import { ARENA_LAYOUTS } from '../data/ArenaLayouts';
+import { isDefaultBounds } from './ArenaBounds';
+import {
+  FULL_COLLISION_MASK,
+  MAX_ONE_WAY_SURFACES,
+  oneWayCategoryForIndex,
+  type OneWaySurface,
+} from './OneWayPlatforms';
+import {
+  CHAIN_LINK_H,
+  MAX_BUMPERS,
+  MAX_PENDULUMS,
+  MAX_SEESAWS,
+  MAX_SPRING_PADS,
+  SEESAW_FULCRUM_H,
+  SPRING_PAD_H,
+  SPRING_PAD_W,
+  WRECKING_BALL_R,
+  planStagePhysics,
+  type DeckSurface,
+  type SolidBox,
+} from './StagePlacement';
 
 export interface RestZone {
   x: number;
@@ -92,6 +125,39 @@ export interface SupportQueryHit {
   slopeAngle: number;
   supportVx: number;
   normalX: number;
+  /**
+   * Vertical extent (px) of the solid that was contacted.
+   *
+   * Added for pillar 7: wall-slide and `WALL KICK!` must be geometrically
+   * restricted to genuine vertical walls, pillars and thick blocks, and rejected
+   * on thin one-way shelves and floating ledges. Without the contacted body's
+   * height the fighter had no way to tell a 400px wall from a 20px ledge edge,
+   * which is exactly why `WALL KICK!` re-triggered endlessly under thin ledges.
+   * 0 when nothing was hit.
+   */
+  boxHeightPx: number;
+  /**
+   * World Y of the walkable top face when the contacted solid is a one-way catwalk,
+   * otherwise null.
+   *
+   * Grounding is decided twice and independently in this game — physically by Matter
+   * collision, and logically by this query, which is what `Fighter.probeGroundSupport`
+   * reports as `grounded`. A one-way deck has to be suppressed in BOTH or the fighter
+   * falls through the deck while `isGrounded()` still returns true, leaving jump, dash,
+   * shield and the coyote-time window all reading ground that is not there. Reporting
+   * the top face here is what lets `BattleScene` run the same pure predicate
+   * (`OneWayPlatforms.oneWaySurfaceIsSolid`) that decides the collision mask.
+   */
+  oneWayTopY: number | null;
+  /**
+   * Id of the contacted one-way catwalk, or null.
+   *
+   * The id, not just a boolean, because each catwalk owns its own collision category
+   * and only the specific deck a fighter is dropping through may be suppressed. A
+   * blanket "one-way support is off" would drop the fighter through every catwalk at
+   * once, including the one it is supposed to land on next.
+   */
+  oneWaySurfaceId: number | null;
 }
 
 export interface DestructiblePlatform {
@@ -164,6 +230,13 @@ export interface BuiltArena {
   seesaws: SeesawBridge[];
   movingPlatforms: MovingPlatform[];
   reactorPylons: ReactorPylon[];
+  /**
+   * One-way (`--------`) drop-through catwalk surfaces, in build order.
+   *
+   * Empty for every arena until Phase C lays catwalks. `BattleScene` skips the whole
+   * one-way pass when this is empty, so the 18 shipped arenas are unaffected.
+   */
+  oneWaySurfaces: OneWaySurface[];
   getWaterSurfaceY: (x: number, time: number) => number | null;
   getThermalUpdraft: (x: number, y: number) => number;
   getFlowForceAt: (x: number, y: number, time: number) => { fx: number; fy: number };
@@ -428,7 +501,16 @@ export class ArenaBuilder {
       maxY: number;
       dp?: DestructiblePlatform;
       gp?: GlassPanel;
+      /** True for a `--------` one-way drop-through catwalk. */
+      oneWay?: boolean;
+      /** Id of the catwalk in `oneWaySurfaces`, when `oneWay`. */
+      oneWayId?: number;
     }[] = [];
+    // One-way catwalk surfaces, exposed on BuiltArena so BattleScene can decide the
+    // collision mask and support suppression per fighter per tick. Empty for every
+    // arena until Phase C starts laying catwalks, and the whole feature is skipped
+    // when it is — so the 18 shipped arenas are bit-for-bit unaffected.
+    const oneWaySurfaces: OneWaySurface[] = [];
     const props: PhysicsProp[] = [];
     const bumpers: Bumper[] = [];
     const springPads: SpringPad[] = [];
@@ -694,8 +776,29 @@ export class ArenaBuilder {
       trimHex = meta.accent,
       restitution = 0.06,
       angle = 0,
-      destructible = false
+      destructible = false,
+      oneWay = false
     ): MatterJS.BodyType => {
+      // Pillar 1 — apply the audit-verified geometry repair for this authored
+      // ledge: raises head-bonk ceilings and lifts decks that hung too low over
+      // lava. Walls/shell blocks are never in the table, so blast zones and the
+      // chamber silhouette are untouched.
+      y = correctedPlatformY(arenaId, x, y, w, h);
+      // Each catwalk gets its OWN collision category bit. One shared category cannot
+      // work: clearing it is all-or-nothing, and a fighter standing on an upper deck is
+      // always above every deck below it, so the union is always "solid" and it can
+      // never drop through. Past the cap the deck degrades to ordinary solid geometry
+      // and says so, rather than aliasing two catwalks onto one bit and making them
+      // pass through together.
+      const oneWayCategory = oneWay ? oneWayCategoryForIndex(oneWaySurfaces.length) : null;
+      if (oneWay && oneWayCategory === null) {
+        console.warn(
+          `[ArenaBuilder] ${arenaId}: one-way catwalk #${oneWaySurfaces.length + 1} exceeds ` +
+            `MAX_ONE_WAY_SURFACES (${MAX_ONE_WAY_SURFACES}); building it solid instead.`
+        );
+      }
+      const isOneWay = oneWayCategory !== null;
+      const oneWayId = isOneWay ? oneWaySurfaces.length + 1 : null;
       const sx = x;
       const sy = y;
       const sw = w;
@@ -705,8 +808,26 @@ export class ArenaBuilder {
         angle,
         friction: 0.65,
         restitution,
+        // Label stays 'arena_wall' for one-way decks: BattleScene's wall-slam bonus
+        // damage keys on it, and a catwalk is still a surface to be slammed into. The
+        // one-way identity travels in the collision category and in fastSolidBoxes.
         label: 'arena_wall',
+        ...(isOneWay
+          ? {
+              collisionFilter: {
+                category: oneWayCategory,
+                mask: FULL_COLLISION_MASK,
+                group: 0,
+              },
+            }
+          : {}),
       });
+      if (oneWayId !== null) {
+        // Carried on the body so the Matter-intersection grounding path in
+        // `Fighter.probeGroundSupport` can name the catwalk too, not just the
+        // fast-box path. Both grounding paths must report the same identity.
+        (b as unknown as { oneWaySurfaceId?: number }).oneWaySurfaceId = oneWayId;
+      }
       this.scene.matter.world.add(b);
       staticBodies.push(b);
 
@@ -758,13 +879,23 @@ export class ArenaBuilder {
       if (Math.abs(angle) < 0.2 && sw >= 140 && sh <= 80 && sy > 150) {
         allPlatformSurfaces.push({ x: sx, topY: sy - sh * 0.5, w: sw, dp: dpRef });
       }
+      let boxMinX: number;
+      let boxMaxX: number;
+      let boxMinY: number;
+      let boxMaxY: number;
       if (Math.abs(angle) < 0.08) {
+        boxMinX = sx - sw * 0.5;
+        boxMaxX = sx + sw * 0.5;
+        boxMinY = sy - sh * 0.5;
+        boxMaxY = sy + sh * 0.5;
         fastSolidBoxes.push({
-          minX: sx - sw * 0.5,
-          maxX: sx + sw * 0.5,
-          minY: sy - sh * 0.5,
-          maxY: sy + sh * 0.5,
+          minX: boxMinX,
+          maxX: boxMaxX,
+          minY: boxMinY,
+          maxY: boxMaxY,
           dp: dpRef,
+          oneWay: isOneWay || undefined,
+          oneWayId: oneWayId ?? undefined,
         });
       } else {
         // Include angled ricochet banks in fast AABB envelope with conservative bounds
@@ -772,11 +903,32 @@ export class ArenaBuilder {
         const sa = Math.abs(Math.sin(angle));
         const hw = (sw * ca + sh * sa) * 0.45;
         const hh = (sw * sa + sh * ca) * 0.45;
+        boxMinX = sx - hw;
+        boxMaxX = sx + hw;
+        boxMinY = sy - hh;
+        boxMaxY = sy + hh;
         fastSolidBoxes.push({
-          minX: sx - hw,
-          maxX: sx + hw,
-          minY: sy - hh,
-          maxY: sy + hh,
+          minX: boxMinX,
+          maxX: boxMaxX,
+          minY: boxMinY,
+          maxY: boxMaxY,
+          oneWay: isOneWay || undefined,
+          oneWayId: oneWayId ?? undefined,
+        });
+      }
+      if (isOneWay) {
+        oneWaySurfaces.push({
+          // 1-based and assigned in build order, so the id is stable for a given
+          // arena layout — the drop window is keyed by it.
+          id: oneWayId!,
+          minX: boxMinX,
+          maxX: boxMaxX,
+          topY: boxMinY,
+          // The underside: a dropping fighter must clear the whole slab before the
+          // deck goes solid again, or it is caught inside the landing tolerance and
+          // pops back up onto the surface it just dropped through.
+          bottomY: boxMaxY,
+          category: oneWayCategory,
         });
       }
       return b;
@@ -807,7 +959,9 @@ export class ArenaBuilder {
         isStatic: false,
         friction: 0.9, // high friction carries fighters standing on deck
         restitution: 0.1,
-        density: 0.003,
+        // Densities are scaled by 0.309 to match the recalibrated fighter mass
+        // scale, preserving every prop:fighter mass ratio in the game.
+        density: 0.000927,
         label: 'moving_platform',
         collisionFilter: { category: 2, mask: 1 | 2 | 4, group: 0 }, // fighters, platforms, props
       });
@@ -850,6 +1004,241 @@ export class ArenaBuilder {
         phase: 0,
         periodSec,
         reversed: false,
+      });
+    };
+
+    /* ================================================================== */
+    /* Pillar 5 — interactive stage physics elements.                      */
+    /*                                                                     */
+    /* These four builders close a real gap: `seesaws`, `bumpers`,           */
+    /* `springPads` and `pendulums` were declared on `BuiltArena`, had full   */
+    /* update loops here, full collision responses in `BattleScene` and       */
+    /* `WeaponSystem`, full trajectory prediction in `TrajectorySight`, and   */
+    /* five generated textures (`prop_wrecking_ball`, `prop_chain_link`,      */
+    /* `prop_spring_pad`, `prop_seesaw_pivot`, `prop_bumper`) — but not one    */
+    /* creation site. Every consumer iterated an array that was always        */
+    /* empty, so the round-intro callout advertised TILTING BRIDGES and       */
+    /* CHAIN ANVILS on stages where neither existed.                          */
+    /*                                                                     */
+    /* Placement is derived from the decks that actually got built rather     */
+    /* than authored per arena, and every candidate is clearance-checked, so  */
+    /* an element is never spawned intersecting geometry. An arena with no    */
+    /* legal spot gets no element — `populateStagePhysics` reports what it    */
+    /* really built and the audit asserts the callout matches.                */
+    /* ================================================================== */
+
+    /**
+     * A hinged catapult plank balanced on a fulcrum standing on a *narrow* ledge.
+     *
+     * The ledge must be narrow relative to the plank on purpose: the plank tilts up
+     * to `SEESAW_MAX_TILT_RAD`, which drops each end by `halfW * sin(tilt)` — about
+     * 86px for a 460px plank. If the ledge extended that far the ends would drive
+     * into it, so the ledge is required to be well inside the plank's span and the
+     * swept region is clearance-checked before anything is created.
+     */
+    const addSeesaw = (
+      pivotX: number,
+      pivotY: number,
+      plankW: number,
+      plankH: number
+    ): void => {
+      if (seesaws.length >= MAX_SEESAWS) return;
+      if (!this.scene.textures.exists('prop_seesaw_pivot')) return;
+
+      // Plank centre sits above the fulcrum so the plank rests ON the pivot and
+      // hinges at its own bottom centre — a real torque arm, not a sliding pin.
+      // Clearance for the whole tilt sweep was verified by `planStagePhysics`.
+      const plankCY = pivotY - plankH * 0.5 - SEESAW_FULCRUM_H;
+
+      const body = this.scene.matter.bodies.rectangle(pivotX, plankCY, plankW, plankH, {
+        isStatic: false,
+        friction: 0.92, // carries a fighter standing on the deck end
+        restitution: 0.08,
+        // Same density scale as `addMovingPlatform` so prop:fighter mass ratios hold.
+        density: 0.000927,
+        label: 'seesaw_plank',
+        collisionFilter: { category: 2, mask: 1 | 2 | 4, group: 0 },
+      });
+      this.scene.matter.world.add(body);
+
+      const constraint = this.scene.matter.add.worldConstraint(body, 0, 0.9, {
+        pointA: { x: pivotX, y: pivotY - 38 },
+        pointB: { x: 0, y: plankH * 0.5 },
+        stiffness: 0.9,
+        damping: 0.02,
+      });
+
+      const plankSprite = this.scene.add
+        .image(
+          pivotX,
+          plankCY,
+          this.getPlatformTexture(plankW, plankH, 0x2c3359, meta.accent, arenaId)
+        )
+        .setScale(1 / this.getPlatformSupersample(plankW, plankH))
+        .setDepth(5.4);
+      const pivotSprite = this.scene.add
+        .image(pivotX, pivotY - 19, 'prop_seesaw_pivot')
+        .setScale(HD_SCALE)
+        .setDepth(5.6);
+      worldObjs.push(plankSprite, pivotSprite);
+
+      seesaws.push({ pivotX, pivotY, plankBody: body, plankSprite, pivotSprite, constraint });
+      allPlatformSurfaces.push({ x: pivotX, topY: plankCY - plankH * 0.5, w: plankW });
+    };
+
+    /**
+     * Pinball bumper: a fixed disc that ricochets projectiles (handled geometrically
+     * in `WeaponSystem`) and bounces fighters (handled by its static Matter body).
+     *
+     * Mounted in open air rather than on a deck — a bumper buried in a ledge has no
+     * approach angle and cannot be bounced off.
+     */
+    const addBumper = (x: number, y: number, r: number): void => {
+      if (bumpers.length >= MAX_BUMPERS) return;
+      if (!this.scene.textures.exists('prop_bumper')) return;
+
+      const body = this.scene.matter.bodies.circle(x, y, r, {
+        isStatic: true,
+        friction: 0.02,
+        restitution: 0.86,
+        label: 'bumper',
+        collisionFilter: { category: 2, mask: 1 | 2 | 4, group: 0 },
+      });
+      this.scene.matter.world.add(body);
+      staticBodies.push(body);
+
+      const sprite = this.scene.add
+        .image(x, y, 'prop_bumper')
+        .setDisplaySize(r * 2, r * 2)
+        .setDepth(13);
+      worldObjs.push(sprite);
+      bumpers.push({ x, y, r, sprite });
+    };
+
+    /**
+     * Super-spring launch pad resting on a deck.
+     *
+     * `BattleScene` reads `body.springRef.sprite` to play the squash tween, so the
+     * record is attached to the body exactly as the glass panels attach `glassRef`.
+     * The pad is placed with its base on the deck top, never sunk into it.
+     */
+    const addSpringPad = (x: number, deckTopY: number): void => {
+      if (springPads.length >= MAX_SPRING_PADS) return;
+      if (!this.scene.textures.exists('prop_spring_pad')) return;
+
+      const cy = deckTopY - SPRING_PAD_H * 0.5;
+      const body = this.scene.matter.bodies.rectangle(x, cy, SPRING_PAD_W, SPRING_PAD_H, {
+        isStatic: true,
+        friction: 0.62,
+        restitution: 0.1,
+        label: 'spring_pad',
+        collisionFilter: { category: 2, mask: 1 | 2 | 4, group: 0 },
+      });
+      this.scene.matter.world.add(body);
+      staticBodies.push(body);
+
+      const sprite = this.scene.add
+        .image(x, cy, 'prop_spring_pad')
+        .setScale(HD_SCALE)
+        .setDepth(13.2);
+      worldObjs.push(sprite);
+
+      const sp: SpringPad = { x, y: cy, body, sprite };
+      (body as unknown as { springRef?: SpringPad }).springRef = sp;
+      springPads.push(sp);
+
+      // Walkable: the pad top is a surface fighters can stand on and launch from.
+      allPlatformSurfaces.push({ x, topY: deckTopY - SPRING_PAD_H, w: SPRING_PAD_W });
+      fastSolidBoxes.push({
+        minX: x - SPRING_PAD_W * 0.5,
+        maxX: x + SPRING_PAD_W * 0.5,
+        minY: deckTopY - SPRING_PAD_H,
+        maxY: deckTopY,
+      });
+    };
+
+    /**
+     * Severable wrecking-ball pendulum hung from an anchor high above a deck.
+     *
+     * The anchor must be far enough above the deck that the ball's lowest swing
+     * point clears it, and the sweep must be free of other geometry — otherwise the
+     * ball rests inside a platform and the constraint fights the collider every step.
+     */
+    const addPendulum = (anchorX: number, anchorY: number, ropeLength: number): void => {
+      if (pendulums.length >= MAX_PENDULUMS) return;
+      if (!this.scene.textures.exists('prop_wrecking_ball')) return;
+      if (!this.scene.textures.exists('prop_chain_link')) return;
+
+      // Start offset from vertical so the ball is already swinging when the round
+      // opens instead of hanging dead until somebody touches it.
+      const startAng = CHAIN_MAX_SWAY_RAD * 2.6;
+      const bx = anchorX + Math.sin(startAng) * ropeLength;
+      const by = anchorY + Math.cos(startAng) * ropeLength;
+
+      const ballBody = this.scene.matter.bodies.circle(bx, by, WRECKING_BALL_R, {
+        isStatic: false,
+        friction: 0.06,
+        restitution: 0.34,
+        frictionAir: 0.012,
+        // ~7 mass units: heavier than a crate (~2) and a fighter (~1.08) so it
+        // clobbers, but not so heavy that it drags the constraint solver.
+        density: 0.0012,
+        label: 'wrecking_ball',
+        collisionFilter: { category: 4, mask: 1 | 2 | 4, group: 0 },
+      });
+      this.scene.matter.world.add(ballBody);
+
+      const constraint = this.scene.matter.add.worldConstraint(ballBody, ropeLength, 0.88, {
+        pointA: { x: anchorX, y: anchorY },
+        pointB: { x: 0, y: 0 },
+        stiffness: 0.88,
+        damping: 0.005,
+      });
+
+      const ballSprite = this.scene.add
+        .image(bx, by, 'prop_wrecking_ball')
+        .setScale(HD_SCALE)
+        .setDepth(15);
+      worldObjs.push(ballSprite);
+
+      const dropShadow = this.scene.textures.exists('fx_contact_shadow')
+        ? this.scene.add
+            .image(bx, by, 'fx_contact_shadow')
+            .setScale(HD_SCALE)
+            .setDepth(4.2)
+            .setAlpha(0.5)
+            .setVisible(false)
+        : undefined;
+      if (dropShadow) worldObjs.push(dropShadow);
+
+      const chainSprites: Phaser.GameObjects.Image[] = [];
+      const n = Math.max(4, Math.min(18, Math.round(ropeLength / CHAIN_LINK_H)));
+      const slope = Math.atan2(by - anchorY, bx - anchorX) + Math.PI / 2;
+      for (let k = 0; k < n; k++) {
+        const frac = (k + 0.5) / n;
+        const lk = this.scene.add
+          .image(
+            anchorX + (bx - anchorX) * frac,
+            anchorY + (by - anchorY) * frac,
+            'prop_chain_link'
+          )
+          .setScale(HD_SCALE)
+          .setRotation(slope)
+          .setDepth(14.6);
+        worldObjs.push(lk);
+        chainSprites.push(lk);
+      }
+
+      pendulums.push({
+        anchorX,
+        anchorY,
+        ropeLength,
+        ballBody,
+        ballSprite,
+        dropShadow,
+        chainSprites,
+        constraint,
+        chainBroken: false,
       });
     };
 
@@ -920,7 +1309,7 @@ export class ArenaBuilder {
       const body = this.scene.matter.bodies.rectangle(x, y, 54, 54, {
         friction: 0.42,
         restitution: 0.36,
-        density: 0.0022,
+        density: 0.00068,
         label: 'prop_crate',
       });
       this.scene.matter.world.add(body);
@@ -3175,6 +3564,29 @@ export class ArenaBuilder {
 
     }
 
+    // ── Phase A: never inherit the default bounds rectangle ──
+    //
+    // Seven arenas (flat_dojo, lava_pit, ocean_boat, glass_bridge, box_warehouse,
+    // sky_shrine, boss_citadel) never assigned `bounds` in their case above, so they
+    // silently ran on the default `-1080..3680 × -540..1320` — 4760×1860, roughly
+    // twice their real geometry (measured content extents 2510–3200 × 642–933).
+    //
+    // That was not cosmetic. `bounds` is the camera clamp rectangle and the
+    // ring-out boundary, so the camera could centre on empty space a thousand pixels
+    // from any platform, and a fighter had to be knocked ~800px past the last deck
+    // before a horizontal blast KO registered — the sibling arenas that DO author
+    // their bounds ring out ~290–390px past content.
+    //
+    // Rather than patch seven cases and leave the failure mode available to the
+    // next arena, any case that leaves bounds at the default now takes them from the
+    // layout data, which is derived from that arena's real content extent by
+    // `ArenaBounds.deriveBounds`. `isDefaultBounds` makes the check exact, so an
+    // arena that legitimately authors these same numbers would still be honoured.
+    if (isDefaultBounds(bounds)) {
+      const authored = ARENA_LAYOUTS[arenaId]?.bounds;
+      if (authored) bounds = { ...authored };
+    }
+
     // Assemble 10-Layer Hybrid (32-Bit Pixel Art + Vector + Stylized Realism) Parallax & Liquid FX Rig!
     const liquidSurf =
       hazardType === 'ocean' && waterLevelY !== null
@@ -3213,6 +3625,9 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: 0,
             normalX: dLeft < dRight ? -1 : 1,
+            boxHeightPx: box.maxY - box.minY,
+            oneWayTopY: box.oneWay ? box.minY : null,
+            oneWaySurfaceId: box.oneWayId ?? null,
           };
         }
       }
@@ -3226,6 +3641,9 @@ export class ArenaBuilder {
               slopeAngle: Phaser.Math.Clamp(bp.body.angle, -0.55, 0.55),
               supportVx: bp.body.velocity.x,
               normalX: x < bp.body.position.x ? -1 : 1,
+              boxHeightPx: b.max.y - b.min.y,
+              oneWayTopY: null,
+              oneWaySurfaceId: null,
             };
           }
         }
@@ -3243,9 +3661,20 @@ export class ArenaBuilder {
           if (Math.abs(lx) <= halfW && Math.abs(ly) <= 18) {
             return {
               hit: true,
-              slopeAngle: Phaser.Math.Clamp(pb.angle, -0.55, 0.55),
+              // Pillar 5 — tilt clamped to +/-22 degrees, per spec. The old +/-0.55
+              // rad (+/-31.5 deg) let the plank tilt far enough that footing felt
+              // like ice rather than a balanced bridge.
+              slopeAngle: Phaser.Math.Clamp(
+                pb.angle,
+                -SEESAW_MAX_TILT_RAD,
+                SEESAW_MAX_TILT_RAD
+              ),
               supportVx: pb.velocity.x - pb.angularVelocity * dy,
               normalX: dx < 0 ? -1 : 1,
+              // A seesaw plank is a thin tilting deck, never a kickable wall.
+              boxHeightPx: pb.bounds.max.y - pb.bounds.min.y,
+              oneWayTopY: null,
+              oneWaySurfaceId: null,
             };
           }
         }
@@ -3259,6 +3688,9 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: pr.body.velocity.x,
             normalX: x < pr.body.position.x ? -1 : 1,
+            boxHeightPx: b.max.y - b.min.y,
+            oneWayTopY: null,
+            oneWaySurfaceId: null,
           };
         }
       }
@@ -3278,10 +3710,21 @@ export class ArenaBuilder {
             slopeAngle: 0,
             supportVx: mp.body.velocity.x,
             normalX: x < mp.body.position.x ? -1 : 1,
+            boxHeightPx: b.max.y - b.min.y,
+            oneWayTopY: null,
+            oneWaySurfaceId: null,
           };
         }
       }
-      return { hit: false, slopeAngle: 0, supportVx: 0, normalX: 0 };
+      return {
+        hit: false,
+        slopeAngle: 0,
+        supportVx: 0,
+        normalX: 0,
+        boxHeightPx: 0,
+        oneWayTopY: null,
+        oneWaySurfaceId: null,
+      };
     };
 
     const projectShadowY = (x: number, y: number): number | null => {
@@ -3545,7 +3988,9 @@ export class ArenaBuilder {
       if (dp.hp <= 0) {
         dp.hp = 0;
         dp.damageStage = 3;
-        dp.rebuildMs = 6500;
+        // Pillar 5 — regenerate after 11s (was 6.5s), with a 2s holographic reform
+        // telegraph (was 1.4s) so a bridge coming back is readable, not a pop-in.
+        dp.rebuildMs = BREAKABLE_REBUILD_MS;
         dp.sprite.setVisible(false);
         for (const sObj of dp.supportObjs) sObj.setVisible(false);
         dp.crackSprite.setVisible(false);
@@ -3581,7 +4026,7 @@ export class ArenaBuilder {
           const rb = this.scene.matter.bodies.rectangle(rx, ry, 34, 28, {
             restitution: 0.35,
             friction: 0.45,
-            density: 0.006,
+            density: 0.001854,
             chamfer: { radius: 5 },
             label: 'falling_rubble',
           });
@@ -3619,7 +4064,9 @@ export class ArenaBuilder {
       gp.hp -= dmg;
       if (gp.hp <= 0) {
         gp.broken = true;
-        gp.rebuildMs = 6800;
+        // Pillar 5 — breakable glass follows the same 11s regenerate / 2s telegraph
+        // schedule as cracked slag decks, so both read as one consistent rule.
+        gp.rebuildMs = BREAKABLE_REBUILD_MS;
         gp.sprite.setVisible(false);
         if (gp.body) {
           safeRemoveBody(gp.body);
@@ -3918,7 +4365,7 @@ export class ArenaBuilder {
       for (const dp of destructiblePlatforms) {
         if (dp.damageStage === 3) {
           dp.rebuildMs -= safeDt;
-          if (dp.rebuildMs > 0 && dp.rebuildMs < 1400) {
+          if (dp.rebuildMs > 0 && dp.rebuildMs < BREAKABLE_TELEGRAPH_MS) {
             // Blueprint holographic shimmer warning before platform reforms!
             dp.crackSprite
               .setTexture('ui_bar_cyan')
@@ -3990,8 +4437,17 @@ export class ArenaBuilder {
       // Update Hinged Catapult Seesaws (True Constraint Dynamics — never zero plank velocity!)
       for (const ss of seesaws) {
         const ang = ss.plankBody.angle;
-        if (Math.abs(ang) > 0.48) {
-          const clampedAng = Phaser.Math.Clamp(ang, -0.48, 0.48);
+        // Was a hardcoded 0.48 rad (27.5 deg) while `querySupportAt` projected the
+        // plank surface using SEESAW_MAX_TILT_RAD (22 deg): past 22 deg the support
+        // query clamped to an angle the body had not reached, so a fighter standing
+        // on a fully-tilted plank was stood on geometry that did not match the
+        // collider. Both sites now share the one spec constant.
+        if (Math.abs(ang) > SEESAW_MAX_TILT_RAD) {
+          const clampedAng = Phaser.Math.Clamp(
+            ang,
+            -SEESAW_MAX_TILT_RAD,
+            SEESAW_MAX_TILT_RAD
+          );
           this.scene.matter.body.setAngle(ss.plankBody, clampedAng);
           this.scene.matter.body.setAngularVelocity(
             ss.plankBody,
@@ -4246,6 +4702,64 @@ export class ArenaBuilder {
     addRestZone(bounds.minX + 120, midY - 100, 140, 80, true);
     addRestZone(bounds.maxX - 120, midY + 100, 140, 80, true);
 
+    /* ================================================================== */
+    /* Pillar 5 — place the interactive elements the layout's `fx` flags     */
+    /* advertise, on geometry that was actually built.                       */
+    /*                                                                     */
+    /* Driven from `ARENA_LAYOUTS[arenaId].fx` — the same data the round-intro */
+    /* callout reads — so the banner and the stage cannot disagree about what  */
+    /* exists. Positions come from the real deck list rather than authored per */
+    /* arena, and each builder clearance-checks its own footprint, so an arena  */
+    /* whose decks leave no legal spot simply gets fewer elements.             */
+    /* ================================================================== */
+    const populateStagePhysics = (): void => {
+      const fx = ARENA_LAYOUTS[arenaId]?.fx;
+      if (!fx) return;
+      // Destructible decks are excluded: an element mounted on a platform that can
+      // be destroyed would be left hanging in the air when it breaks.
+      const decks: DeckSurface[] = allPlatformSurfaces
+        .filter((sf) => !sf.dp)
+        .map((sf) => ({ x: sf.x, topY: sf.topY, w: sf.w }));
+      const boxes: SolidBox[] = fastSolidBoxes.map((b) => ({
+        minX: b.minX,
+        maxX: b.maxX,
+        minY: b.minY,
+        maxY: b.maxY,
+      }));
+
+      // All clearance, sizing and mutual-exclusion decisions live in the pure
+      // planner so they are testable without a Phaser scene; this loop only creates
+      // the bodies and sprites it was told to.
+      const plan = planStagePhysics({
+        fx: {
+          seesawBridges: fx.seesawBridges,
+          runeJumpPads: fx.runeJumpPads,
+          breakableBridges: fx.breakableBridges,
+          chainAnvils: fx.chainAnvils,
+        },
+        decks,
+        boxes,
+        bounds,
+        hazardY,
+      });
+
+      for (const ss of plan.seesaws) addSeesaw(ss.pivotX, ss.pivotY, ss.plankW, ss.plankH);
+      for (const sp of plan.springPads) addSpringPad(sp.x, sp.deckTopY);
+      for (const b of plan.bumpers) addBumper(b.x, b.y, b.r);
+      for (const pd of plan.pendulums) addPendulum(pd.anchorX, pd.anchorY, pd.ropeLength);
+    };
+    populateStagePhysics();
+
+    // Pillar 1 — HUD-safe spawn / pickup exclusion. Pushes any anchor that sits
+    // under the top HUD band, inside the outer wall inset, inside the hazard, or
+    // embedded in a solid ledge to the nearest legal position. Keyed on authored
+    // coordinates so the 4P variants are corrected too when they share one.
+    spawnPoints = correctedAnchorList(arenaId, spawnPoints);
+    weaponSpawns = correctedAnchorList(arenaId, weaponSpawns);
+    const correctedBoss = correctedAnchor(arenaId, bossSpawn.x, bossSpawn.y);
+    bossSpawn.x = correctedBoss.x;
+    bossSpawn.y = correctedBoss.y;
+
     return {
       meta,
       spawnPoints,
@@ -4272,6 +4786,7 @@ export class ArenaBuilder {
       getThermalUpdraft,
       getFlowForceAt,
       isNonNewtonianSlime: arenaId === 'box_warehouse',
+      oneWaySurfaces,
       querySupportAt,
       projectShadowY,
       applySurfaceZone,

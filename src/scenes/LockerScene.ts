@@ -5,6 +5,7 @@ import {
   COLORS,
   EYES,
   getAuraSpec,
+  getHatSpec,
   getShapeSpec,
   getSkinSpec,
   HANDS,
@@ -19,10 +20,22 @@ import {
   getColoredShapeTexture,
   getFaceTexture,
   getHandTexture,
-  getHatTexture,
+  getHatCardGlintTexture,
+  getHatCardGlowTexture,
+  getHatCardHeroTexture,
   HD_SCALE,
   resolveAccentColorHex,
 } from '../gfx/ProceduralTextures';
+import {
+  HAT_CARD_LAYOUT,
+  HAT_CARD_W,
+  HERO_ART_RECT,
+  RARITY_BACKLIGHT_ALPHA,
+  ellipsize,
+  layoutTagChips,
+} from '../gfx/HatCardFraming';
+import { prefersReducedMotion } from '../systems/AccessibilitySettings';
+import { getGraphicsPreset } from '../systems/GraphicsQuality';
 import { getShapeCrownGeometry } from '../gfx/HatGeometryEngine';
 import {
   getExactButtonTex,
@@ -31,6 +44,18 @@ import {
   uiPanel,
 } from '../gfx/UIFactory';
 import { storage } from '../services/storage';
+import {
+  balanceTwoLines,
+  formatChannelButtonLabel,
+  formatColorSlotBadge,
+  hatCardTags,
+  hatDisplayBadge,
+  isSwatchSelectedOnActiveChannel,
+  resolveSwatchContrast,
+  toMultiline,
+  wrapIntoLines,
+  type HatTagKind,
+} from '../systems/UiText';
 import {
   AuraId,
   AuraSpec,
@@ -75,6 +100,24 @@ export class LockerScene extends Phaser.Scene {
   private colorPage = 0;
   private arsenalPage = 0;
   private colorChannel: ColorChannel = 'primary';
+  /**
+   * Live references to every `COLORS`-tab label that depends on `colorChannel`.
+   *
+   * Toggling between `PRIMARY BODY` and `PATTERN ACCENT` must update *every*
+   * visible swatch's `SET BODY` / `SET ACCENT` badge on the current page
+   * immediately. Keeping direct handles lets `syncColorChannelLabels()` rewrite
+   * them in place on the same frame as the toggle, so correctness no longer
+   * depends on the grid happening to be fully rebuilt.
+   */
+  private colorSwatchBadges: {
+    txt: Phaser.GameObjects.Text;
+    hex: number;
+  }[] = [];
+  private colorChannelLabels: {
+    txt: Phaser.GameObjects.Text;
+    bg: Phaser.GameObjects.Image;
+    channel: ColorChannel;
+  }[] = [];
   private previewOverrideShape: ShapeId | null = null;
   private previewOverrideSkin: SkinPatternId | null = null;
   private previewOverrideAura: AuraId | null = null;
@@ -84,7 +127,6 @@ export class LockerScene extends Phaser.Scene {
   private testShape: ShapeId | 'boss_octa' | null = null;
   private rivalPresetIdx = -1;
   private rivalPresetBanner: string | null = null;
-  private animateNextGridCascade = true;
   private previewRig!: ExpressiveRig;
   private previewWeaponIdx = 0;
   private previewShield = false;
@@ -123,7 +165,6 @@ export class LockerScene extends Phaser.Scene {
   create(): void {
     this.previewShield = false;
     this.previewWeaponIdx = 0;
-    this.animateNextGridCascade = true;
 
     this.bgImg = this.add
       .image(0, 0, 'menu_full_bg_hd')
@@ -220,7 +261,6 @@ export class LockerScene extends Phaser.Scene {
         this.previewOverrideSkin = null;
         this.previewOverrideAura = null;
         this.rivalPresetBanner = null;
-        this.animateNextGridCascade = true;
         sound.playClick();
         this.previewRig.triggerEquipPop();
         this.refreshPreviewAndGrid();
@@ -240,7 +280,6 @@ export class LockerScene extends Phaser.Scene {
         this.previewOverrideSkin = null;
         this.previewOverrideAura = null;
         this.rivalPresetBanner = null;
-        this.animateNextGridCascade = true;
         sound.playClick();
         this.previewRig.triggerEquipPop();
         this.refreshPreviewAndGrid();
@@ -534,27 +573,34 @@ export class LockerScene extends Phaser.Scene {
     }
   }
 
+  /**
+   * Attach hover feedback to a shop card.
+   *
+   * Cards mount **instantly**: there is no staggered per-index delay and no
+   * fade-in from alpha 0. The previous cascade (`delay: index * 20`, up to 240ms,
+   * starting at alpha 0 / scale 0.84) meant that switching tab or page briefly
+   * showed an empty or half-populated grid, and on slower frames the tail cards
+   * were still invisible while already hit-testable. Every card is now fully
+   * opaque, full-scale and correctly positioned on the frame it is created.
+   *
+   * Hover lift is retained — that is direct interaction feedback on a single
+   * card, not a mount transition.
+   *
+   * @param index retained for signature stability with existing call sites.
+   */
   private attachCardChoreography(
     card: Phaser.GameObjects.Container,
     hit: Phaser.GameObjects.Zone,
     index: number
   ): void {
+    void index;
     const baseY = card.y;
-    if (this.animateNextGridCascade) {
-      card.setAlpha(0);
-      card.setScale(0.84);
-      card.setY(baseY + 14);
-      this.tweens.add({
-        targets: card,
-        alpha: 1,
-        scaleX: 1,
-        scaleY: 1,
-        y: baseY,
-        duration: 240,
-        delay: Math.min(index * 20, 240),
-        ease: 'Back.easeOut',
-      });
-    }
+
+    // Guarantee the resting state explicitly: pooled slots and freshly created
+    // containers must never inherit a stale alpha/scale/offset from a previous
+    // tab's hover or cascade.
+    card.setAlpha(1).setScale(1).setY(baseY);
+    this.tweens.killTweensOf(card);
 
     hit.on('pointerover', () => {
       if (!card.active) return;
@@ -582,6 +628,98 @@ export class LockerScene extends Phaser.Scene {
         ease: 'Quad.easeOut',
       });
     });
+  }
+
+  /**
+   * Hover glint + idle bob for a hat card's hero art.
+   *
+   * Kept off the card container itself because `attachCardChoreography` already owns
+   * the container's scale/alpha/y tween for every tab; driving the hero image
+   * separately means the two cannot fight over the same properties.
+   *
+   * `motionAllowed` gates everything here. The glint still exists as a sprite when
+   * motion is off — it is simply never tweened and stays at alpha 0 — so no caller has
+   * to branch on it later.
+   */
+  private attachHatCardGlint(
+    hit: Phaser.GameObjects.Zone,
+    glint: Phaser.GameObjects.Image,
+    hero: Phaser.GameObjects.Image,
+    motionAllowed: boolean
+  ): void {
+    if (!motionAllowed) {
+      glint.setAlpha(0);
+      return;
+    }
+    const restX = glint.x;
+    glint.setX(restX - 92);
+    hit.on('pointerover', () => {
+      if (!glint.active) return;
+      this.tweens.killTweensOf(glint);
+      glint.setX(restX - 92).setAlpha(0.5);
+      this.tweens.add({
+        targets: glint,
+        x: restX + 92,
+        alpha: 0,
+        duration: 620,
+        ease: 'Cubic.easeOut',
+      });
+    });
+    hit.on('pointerout', () => {
+      if (!glint.active) return;
+      this.tweens.killTweensOf(glint);
+      glint.setAlpha(0).setX(restX - 92);
+    });
+
+    // Slow idle bob so the hero reads as an object rather than a sticker. Small enough
+    // not to disturb the neighbouring cards' rhythm, and on the image, never the
+    // container, so the hover scale stays clean.
+    const restY = hero.y;
+    this.tweens.add({
+      targets: hero,
+      y: restY - 2.5,
+      duration: 1900,
+      ease: 'Sine.easeInOut',
+      yoyo: true,
+      repeat: -1,
+    });
+  }
+
+  /**
+   * Rising ember motes over an animated hat's card.
+   *
+   * A fixed three-sprite drift, staggered by the card's grid index so a row of animated
+   * hats does not pulse in lockstep. Deliberately tiny: this runs for every animated
+   * card on the page at once, and the battery preset suppresses it entirely at the call
+   * site.
+   */
+  private attachHatCardEmbers(
+    card: Phaser.GameObjects.Container,
+    cx: number,
+    cy: number,
+    vfxHex: number,
+    index: number
+  ): void {
+    if (!this.textures.exists('fx_proj_glow')) return;
+    for (let i = 0; i < 3; i++) {
+      const mote = this.add
+        .image(cx + (i - 1) * 21, cy + 26, 'fx_proj_glow')
+        .setTint(vfxHex)
+        .setBlendMode(Phaser.BlendModes.ADD)
+        .setScale((0.13 + i * 0.03) * HD_SCALE)
+        .setAlpha(0);
+      card.add(mote);
+      this.tweens.add({
+        targets: mote,
+        y: cy - 34 - i * 7,
+        alpha: { from: 0.55, to: 0 },
+        duration: 1750 + i * 320,
+        // Stagger by grid position as well as by mote, so adjacent cards drift apart.
+        delay: ((index * 260) + i * 430) % 2100,
+        ease: 'Sine.easeIn',
+        repeat: -1,
+      });
+    }
   }
 
   private refreshPreviewAndGrid(): void {
@@ -637,6 +775,22 @@ export class LockerScene extends Phaser.Scene {
           : '';
       this.taglineText.setText(
         `${spec.name} • AURA: [${auraSpec.name}${auraPreviewTag}]\n${auraSpec.tagline}`
+      );
+    } else if (this.activeTab === 'hat') {
+      // The hat tab used to fall through to the shape branch below, so previewing a hat
+      // described the fighter's passive and never mentioned the hat. That also matters
+      // for the shop card: the card's tagline is ellipsized to one line to give the hero
+      // art its room, and this panel is where the full copy has to live for that trade to
+      // be honest.
+      const hatSpec = getHatSpec(effectiveHat);
+      const hatPreviewTag =
+        this.previewOverrideHat && this.previewOverrideHat !== loadout.hat
+          ? ' (PREVIEWING LOCKED)'
+          : '';
+      this.taglineText.setText(
+        effectiveHat === 'none'
+          ? `${spec.name} • HEADGEAR: [NONE]\nBare-headed. Nothing to see up there.`
+          : `${spec.name} • HAT: [${hatSpec.name}${hatPreviewTag}]\n${hatSpec.tagline}`
       );
     } else {
       const previewTag =
@@ -823,7 +977,6 @@ export class LockerScene extends Phaser.Scene {
           'PREV PAGE',
           () => {
             this.arsenalPage = (this.arsenalPage - 1 + totalPages) % totalPages;
-            this.animateNextGridCascade = true;
             this.refreshPreviewAndGrid();
           },
           'ui_ico_back'
@@ -837,7 +990,6 @@ export class LockerScene extends Phaser.Scene {
           `NEXT PAGE (${this.arsenalPage + 1}/${totalPages})`,
           () => {
             this.arsenalPage = (this.arsenalPage + 1) % totalPages;
-            this.animateNextGridCascade = true;
             this.refreshPreviewAndGrid();
           },
           'ui_ico_play'
@@ -855,7 +1007,6 @@ export class LockerScene extends Phaser.Scene {
       }
     }
 
-    this.animateNextGridCascade = false;
   }
 
   private renderSkinsTab(
@@ -1338,11 +1489,14 @@ export class LockerScene extends Phaser.Scene {
       rare: { hex: 0x2ed573, css: '#2ed573', tag: 'RARE' },
       mythic: { hex: 0xff6b81, css: '#ff85a2', tag: 'MYTHIC' },
     };
-    const styleLabel: Record<HatSpec['artStyle'], { txt: string; css: string }> = {
-      realistic: { txt: 'REAL', css: '#fcd34d' },
-      stylized: { txt: 'STYL', css: '#f472b6' },
-      vector: { txt: 'VEC', css: '#38bdf8' },
-      pixel256: { txt: '256PX', css: '#00f5d4' },
+    // Accent colour per internal art style. The *colour language* is preserved,
+    // but the badge TEXT now comes from `hatDisplayBadge()` so players never see
+    // raw renderer codes (`STYL`, `STYL•ANIM`, `REAL•ANIM`, `VEC•ANIM`, `256PX`).
+    const styleAccentCss: Record<HatSpec['artStyle'], string> = {
+      realistic: '#fcd34d',
+      stylized: '#f472b6',
+      vector: '#38bdf8',
+      pixel256: '#00f5d4',
     };
 
     slice.forEach((ht, index) => {
@@ -1355,7 +1509,16 @@ export class LockerScene extends Phaser.Scene {
       const equipped = loadout.hat === ht.id;
       const previewingLocked = !unlocked && this.previewOverrideHat === ht.id;
       const tMeta = tierMeta[ht.tier];
-      const sMeta = styleLabel[ht.artStyle];
+      // Clean player-facing badge copy. `badge.renderMeta` carries the untouched
+      // internal art-style / animated flags, which stay the single source of truth
+      // for renderer selection below (texture baker + VFX glow).
+      const badge = hatDisplayBadge({
+        id: ht.id,
+        artStyle: ht.artStyle,
+        animated: ht.animated,
+        tier: ht.tier,
+      });
+      const sCss = styleAccentCss[badge.renderMeta.artStyle];
 
       const item = this.add.container(x, y);
       const borderCol = equipped
@@ -1369,99 +1532,135 @@ export class LockerScene extends Phaser.Scene {
       const g = uiPanel(this, 0, 0, 170, 184, borderCol, 'card');
       item.add(g);
 
-      // Top-right Tier Badge + Top-left Art-Style / Animated Badge
-      const tagBg = uiPanel(this, 49, -74, 54, 18, tMeta.hex, 'recessed');
-      const tierTxt = this.add
-        .text(49, -74, tMeta.tag, {
-          fontFamily: '"Trebuchet MS", sans-serif',
-          fontSize: '9.5px',
-          fontStyle: 'bold',
-          color: tMeta.css,
-          resolution: 2,
-        })
-        .setOrigin(0.5);
+      // ====================================================================
+      // HERO ART — measured framing, not a fixed-scale sprite in a corner.
+      //
+      // The old card composited a 0.48x fighter body, a 0.4x face and a 0.76x hat,
+      // which left the hat's ink at roughly 18% of the panel: every mythic crown in
+      // the shop read as the same dark smudge, and the fixed 0.76x was identical for
+      // a wide hachimaki and a narrow spired crown. `getHatCardHeroTexture` measures
+      // the hat's real ink inside its baked 84x56 canvas and scales it to fill
+      // 64-74% of the card, seated on a frosted glass bust placed from the hat's own
+      // crown contact line. A rarity-tinted backlight and a top-left specular bevel
+      // are composited in the same bake so dark hats keep an edge against `#0b1020`.
+      // ====================================================================
+      const heroShape = this.testShape ?? loadout.shape;
+      const heroCX = HERO_ART_RECT.x + HERO_ART_RECT.w / 2;
+      const heroCY = HERO_ART_RECT.y + HERO_ART_RECT.h / 2;
 
-      const badgeLabel = ht.animated ? `${sMeta.txt}•ANIM` : sMeta.txt;
-      const styleBg = uiPanel(this, -41, -74, 72, 18, ht.vfxHex ?? 0x334155, 'recessed');
-      const styleTxt = this.add
-        .text(-41, -74, badgeLabel, {
-          fontFamily: '"Trebuchet MS", sans-serif',
-          fontSize: '8.5px',
-          fontStyle: 'bold',
-          color: ht.animated ? '#fef08a' : sMeta.css,
-          resolution: 2,
-        })
-        .setOrigin(0.5);
-      item.add([tagBg, tierTxt, styleBg, styleTxt]);
+      const glowImg = this.add
+        .image(0, heroCY, getHatCardGlowTexture(this, tMeta.hex))
+        .setScale(HD_SCALE)
+        .setBlendMode(Phaser.BlendModes.ADD)
+        // The 0.24-0.36 budget lives in HatCardFraming, not baked into the texture,
+        // so the readability limit stays in one tested place.
+        .setAlpha(RARITY_BACKLIGHT_ALPHA[ht.tier]);
+      item.add(glowImg);
 
-      // Miniature Fighter Bust wearing the hat on player's equipped shape/skin!
-      const bustY = -18;
-      if (ht.animated && ht.vfxHex && this.textures.exists('fx_proj_glow')) {
-        item.add(
-          this.add
-            .image(0, bustY - 18, 'fx_proj_glow')
-            .setTint(ht.vfxHex)
-            .setBlendMode(Phaser.BlendModes.ADD)
-            .setScale(0.74 * HD_SCALE)
-            .setAlpha(0.42)
-        );
+      const heroImg = this.add
+        .image(heroCX, heroCY, getHatCardHeroTexture(this, ht.id, heroShape))
+        .setScale(HD_SCALE);
+      item.add(heroImg);
+
+      // Live preview: a glint sweep on hover plus ember drift on animated hats. Both
+      // are purely decorative, so both are suppressed by reduced motion and by the
+      // battery preset — a shop card must never be the thing that costs frames.
+      const motionAllowed = !prefersReducedMotion() && getGraphicsPreset() !== 'battery';
+
+      const glintImg = this.add
+        .image(heroCX, heroCY, getHatCardGlintTexture(this))
+        .setScale(HD_SCALE)
+        .setBlendMode(Phaser.BlendModes.ADD)
+        .setAlpha(0);
+      item.add(glintImg);
+
+      if (motionAllowed && badge.renderMeta.animated && ht.vfxHex) {
+        this.attachHatCardEmbers(item, heroCX, heroCY, ht.vfxHex, index);
       }
-      const bodyTex = getColoredShapeTexture(
-        this,
-        loadout.shape,
-        loadout.colorHex,
-        false,
-        false,
-        loadout.skin,
-        loadout.accentColorHex
-      );
-      const bodyImg = this.add
-        .image(0, bustY + 4, bodyTex)
-        .setScale(0.48 * HD_SCALE);
-      const faceImg = this.add
-        .image(0, bustY + 3, getFaceTexture(this, loadout.eyeStyle, 'idle'))
-        .setScale(0.4 * HD_SCALE);
-      item.add([bodyImg, faceImg]);
 
-      const hatTex = getHatTexture(this, ht.id, this.testShape ?? loadout.shape);
-      if (hatTex) {
-        const hatImg = this.add
-          .image(0, bustY - 12, hatTex)
-          .setScale(0.76 * HD_SCALE);
-        item.add(hatImg);
-      }
+      // ====================================================================
+      // TAG CHIPS — measured, wrapped, never clipped.
+      //
+      // The old badges were fixed-width panels (54 / 78 / 118) with the text drawn
+      // over them, so any label longer than the constant ran off the panel edge.
+      // These are laid out from the *measured* text widths and wrap to a second row,
+      // so a chip is always at least as wide as its label.
+      // ====================================================================
+      const tagDefs = hatCardTags({
+        id: ht.id,
+        artStyle: ht.artStyle,
+        animated: ht.animated,
+        tier: ht.tier,
+      });
+      const chipStyle = (kind: HatTagKind): { bg: number; css: string; px: string } => {
+        switch (kind) {
+          case 'rarity':
+            return { bg: tMeta.hex, css: tMeta.css, px: '9.5px' };
+          case 'animated':
+            return { bg: ht.vfxHex ?? 0x334155, css: '#fef08a', px: '8px' };
+          case 'artStyle':
+            return { bg: ht.vfxHex ?? 0x334155, css: sCss, px: '8px' };
+          default:
+            return { bg: ht.vfxHex ?? 0x334155, css: sCss, px: '8.5px' };
+        }
+      };
+      // Labels are created first so their real widths drive the layout; each is then
+      // placed over a panel sized to it.
+      const chipTexts = tagDefs.map((t) => {
+        const st = chipStyle(t.kind);
+        return this.add
+          .text(0, 0, t.kind === 'animated' ? `✦ ${t.label}` : t.label, {
+            fontFamily: '"Trebuchet MS", sans-serif',
+            fontSize: st.px,
+            fontStyle: 'bold',
+            color: st.css,
+            resolution: 2,
+          })
+          .setOrigin(0.5);
+      });
+      const chipLayout = layoutTagChips(chipTexts.map((t) => t.width));
+      chipLayout.chips.forEach((box, i) => {
+        if (!box) return;
+        const st = chipStyle(tagDefs[i]!.kind);
+        const bg = uiPanel(this, box.x, box.y, box.w, box.h, st.bg, 'recessed');
+        chipTexts[i]!.setPosition(box.x, box.y);
+        item.add([bg, chipTexts[i]!]);
+      });
 
       const nameTxt = this.add
-        .text(0, 22, ht.name, {
+        .text(0, HAT_CARD_LAYOUT.nameY, ht.name, {
           fontFamily: 'Impact, "Arial Black", "Trebuchet MS", sans-serif',
-          fontSize: '13px',
+          fontSize: '14px',
           color: '#ffffff',
           stroke: '#0d1020',
-          strokeThickness: 3,
+          strokeThickness: 3.5,
           resolution: 2,
         })
         .setOrigin(0.5);
-      if (nameTxt.width > 148) {
-        nameTxt.setScale(148 / nameTxt.width);
+      if (nameTxt.width > 152) {
+        nameTxt.setScale(152 / nameTxt.width);
       }
       item.add(nameTxt);
 
+      // One ellipsized line rather than a two-line wrap: the hero needs the vertical
+      // room. The full tagline is on the preview panel, which now has a hat branch of
+      // its own (see `refreshPreviewAndGrid`) — before that it showed the shape's
+      // passive on this tab, so truncating here would have dropped the copy entirely.
       const descTxt = this.add
-        .text(0, 35, ht.tagline, {
+        .text(0, HAT_CARD_LAYOUT.taglineY, ellipsize(ht.tagline, 34), {
           fontFamily: '"Trebuchet MS", sans-serif',
-          fontSize: '8.5px',
+          fontSize: '8px',
           fontStyle: 'bold',
           color: '#ffeaa7',
           align: 'center',
-          wordWrap: { width: 152 },
           resolution: 2,
         })
-        .setOrigin(0.5, 0);
+        .setOrigin(0.5);
       item.add(descTxt);
 
       this.addCardStatusBadge(
         item,
-        70,
+        HAT_CARD_LAYOUT.statusY,
         equipped,
         unlocked,
         previewingLocked,
@@ -1469,9 +1668,10 @@ export class LockerScene extends Phaser.Scene {
       );
 
       const hit = this.add
-        .zone(0, 0, 168, 184)
+        .zone(0, 0, HAT_CARD_W - 2, 184)
         .setInteractive({ useHandCursor: true });
       item.add(hit);
+      this.attachHatCardGlint(hit, glintImg, heroImg, motionAllowed);
       hit.on('pointerdown', () => {
         const save = storage.get();
         if (unlocked) {
@@ -1621,19 +1821,15 @@ export class LockerScene extends Phaser.Scene {
     }
     item.add(nameTxt);
 
-    let cleanTag = sk.tagline;
-    if (cleanTag.length > 36) {
-      const clause = cleanTag.split(/\s+[&•—]\s+/)[0].trim();
-      if (clause.length >= 16 && clause.length <= 35) {
-        cleanTag = /[.!]$/.test(clause) ? clause : `${clause}!`;
-      } else {
-        const words = cleanTag
-          .slice(0, 34)
-          .replace(/\s+\S*$/, '')
-          .replace(/\s+(with|and|of|in|on|to|the|a|an|&)$/i, '');
-        cleanTag = `${words.replace(/[&,•\-]+$/, '').trim()}!`;
-      }
-    }
+    // Skins tagline: wrap, never chop. The old code hard-sliced the tagline at
+    // 34 chars and re-appended a "!", which mangled author-written copy (e.g.
+    // "Thin-film holographic interference & pixel prism glints!" became
+    // "Thin-film holographic interference & pixel!"). The card has room for
+    // three 8.2px lines at the 97px wrap width (~22 chars each), and the
+    // longest shipped tagline is 56 chars — so nothing needs to be cut.
+    const cleanTag = toMultiline(
+      wrapIntoLines(sk.tagline, { maxCharsPerLine: 22, maxLines: 3 })
+    );
     const descTxt = this.add
       .text(-16, -10, cleanTag, {
         fontFamily: '"Trebuchet MS", sans-serif',
@@ -1696,6 +1892,10 @@ export class LockerScene extends Phaser.Scene {
     const accName =
       COLORS.find((c) => c.hex === activeAccent)?.name ?? 'Custom';
 
+    // Fresh label registries for this render pass.
+    this.colorSwatchBadges = [];
+    this.colorChannelLabels = [];
+
     const makeChannelBtn = (
       bx: number,
       ch: ColorChannel,
@@ -1734,23 +1934,27 @@ export class LockerScene extends Phaser.Scene {
       hit.on('pointerdown', () => {
         sound.playClick();
         this.colorChannel = ch;
+        // Update every channel-dependent label on the CURRENT page synchronously,
+        // before (and independently of) the full grid rebuild.
+        this.syncColorChannelLabels(loadout);
         this.refreshPreviewAndGrid();
       });
 
       c.add([g, dot, t, hit]);
       this.gridContainer.add(c);
+      this.colorChannelLabels.push({ txt: t, bg: g, channel: ch });
     };
 
     makeChannelBtn(
       664,
       'primary',
-      `PRIMARY BODY: ${primName}`,
+      formatChannelButtonLabel('primary', primName),
       loadout.colorHex
     );
     makeChannelBtn(
       1032,
       'accent',
-      `PATTERN ACCENT: ${accName}`,
+      formatChannelButtonLabel('accent', accName),
       activeAccent
     );
 
@@ -1775,20 +1979,28 @@ export class LockerScene extends Phaser.Scene {
 
       const isPrimary = loadout.colorHex === col.hex;
       const isAccent = activeAccent === col.hex;
-      const selectedOnActive =
-        this.colorChannel === 'primary' ? isPrimary : isAccent;
+      const selectedOnActive = isSwatchSelectedOnActiveChannel(
+        this.colorChannel,
+        isPrimary,
+        isAccent
+      );
 
       const samplePrimary =
         this.colorChannel === 'primary' ? col.hex : loadout.colorHex;
       const sampleAccent =
         this.colorChannel === 'accent' ? col.hex : activeAccent;
 
+      // Generalised swatch legibility: dark entries such as `Obsidian Night` get
+      // their fill and rim lifted so they stay distinguishable from the dark card
+      // body, and the badge label colour is picked by WCAG contrast ratio. This
+      // replaces the previous hard-coded `col.hex === 0x22283e` one-off, which
+      // only ever fixed a single swatch.
+      const contrast = resolveSwatchContrast(col.hex, {
+        selected: selectedOnActive,
+      });
+
       const card = this.add.container(x, y);
-      const rimHex = selectedOnActive
-        ? 0x2ed573
-        : col.hex === 0x22283e
-        ? 0x6c7ae0
-        : col.hex;
+      const rimHex = selectedOnActive ? 0x2ed573 : contrast.rimHex;
       const cardBg = uiPanel(this, 0, 0, 170, 96, rimHex, 'card');
       card.add(cardBg);
 
@@ -1799,7 +2011,7 @@ export class LockerScene extends Phaser.Scene {
         const swatch = this.add
           .image(-49, -3, 'ui_color_swatch')
           .setScale(0.76 * HD_SCALE)
-          .setTint(col.hex === 0x22283e ? 0x424c72 : col.hex);
+          .setTint(contrast.fillHex);
         card.add(swatch);
         if (this.colorChannel === 'accent' || isAccent) {
           const ring = this.add
@@ -1839,27 +2051,27 @@ export class LockerScene extends Phaser.Scene {
       }
       card.add(nameTxt);
 
-      const roleBadge =
-        isPrimary && isAccent
-          ? '★ BODY + ACCENT'
-          : isPrimary
-          ? '★ PRIMARY BODY'
-          : isAccent
-          ? '◆ ACCENT COLOR'
-          : this.colorChannel === 'primary'
-          ? 'SET BODY'
-          : 'SET ACCENT';
+      // Badge copy is a pure function of (channel, isPrimary, isAccent), and the
+      // live Text handle is registered so `syncColorChannelLabels()` can rewrite
+      // every visible card the instant the channel toggles — no page switch and
+      // no dependency on the grid rebuild ordering.
+      const roleBadge = formatColorSlotBadge({
+        channel: this.colorChannel,
+        isPrimary,
+        isAccent,
+      });
 
       const statusTxt = this.add
         .text(-15, 12, roleBadge, {
           fontFamily: '"Trebuchet MS", sans-serif',
           fontSize: '10.5px',
           fontStyle: 'bold',
-          color: selectedOnActive ? '#2ed573' : '#ffd32a',
+          color: contrast.labelCss,
           resolution: 2,
         })
         .setOrigin(0, 0.5);
       card.add(statusTxt);
+      this.colorSwatchBadges.push({ txt: statusTxt, hex: col.hex });
 
       const hit = this.add
         .zone(0, 0, 168, 98)
@@ -1879,6 +2091,9 @@ export class LockerScene extends Phaser.Scene {
         storage.save();
         sound.playClick();
         this.previewRig.triggerEquipPop();
+        // Equipping a colour changes which swatches are `★ PRIMARY BODY` /
+        // `◆ ACCENT COLOR`, so refresh every visible badge on this page at once.
+        this.syncColorChannelLabels(loadout);
         this.refreshPreviewAndGrid();
       });
 
@@ -1896,7 +2111,6 @@ export class LockerScene extends Phaser.Scene {
         'PALETTE 1 (16)',
         () => {
           this.colorPage = 0;
-          this.animateNextGridCascade = true;
           this.refreshPreviewAndGrid();
         },
         'ui_ico_back'
@@ -1910,21 +2124,83 @@ export class LockerScene extends Phaser.Scene {
         'NEW COLORS 2 (16)',
         () => {
           this.colorPage = this.colorPage === 0 ? 1 : 0;
-          this.animateNextGridCascade = true;
           this.refreshPreviewAndGrid();
         },
         'ui_ico_play'
       );
       const pageTxt = this.add
-        .text(848, 652, `PAGE ${this.colorPage + 1} / ${totalPages} • 32 COLORS`, {
-          fontFamily: '"Trebuchet MS", sans-serif',
-          fontSize: '11.5px',
-          fontStyle: 'bold',
-          color: '#ffd32a',
-          resolution: 2,
-        })
+        .text(
+          848,
+          652,
+          `PAGE ${this.colorPage + 1} / ${totalPages} • ${COLORS.length} COLORS`,
+          {
+            fontFamily: '"Trebuchet MS", sans-serif',
+            fontSize: '11.5px',
+            fontStyle: 'bold',
+            color: '#ffd32a',
+            resolution: 2,
+          }
+        )
         .setOrigin(0.5);
       this.gridContainer.add([prevBtn, nextBtn, pageTxt]);
+    }
+  }
+
+  /**
+   * Rewrite every channel-dependent label on the `COLORS` tab in place.
+   *
+   * Called synchronously from the channel toggle and from a swatch selection, so
+   * all visible cards on the CURRENT page flip their `SET BODY` / `SET ACCENT`
+   * badge — and both channel buttons flip their active state — on the very same
+   * frame as the click. A full grid rebuild follows immediately afterwards; this
+   * method makes the sync guarantee structural rather than something that merely
+   * falls out of rebuild ordering, so it keeps holding if the colour grid is ever
+   * moved onto the pooled-slot fast path that the other tabs already use.
+   */
+  private syncColorChannelLabels(loadout: FighterLoadout): void {
+    const activeAccent = resolveAccentColorHex(
+      loadout.colorHex,
+      loadout.accentColorHex
+    );
+
+    // 1. Channel toggle buttons: the active one is amber with ink-dark text.
+    for (const entry of this.colorChannelLabels) {
+      if (!entry.txt.active) continue;
+      const active = entry.channel === this.colorChannel;
+      entry.txt.setColor(active ? '#070914' : '#ffffff');
+      entry.bg
+        .setTexture(
+          getExactButtonTex(
+            this,
+            346,
+            32,
+            active ? 0xffbe0b : 0x6c5ce7,
+            active ? 'tab_active' : 'pill'
+          )
+        )
+        .setScale(HD_SCALE);
+    }
+
+    // 2. Every visible swatch badge on the current page.
+    for (const badge of this.colorSwatchBadges) {
+      if (!badge.txt.active) continue;
+      const isPrimary = loadout.colorHex === badge.hex;
+      const isAccent = activeAccent === badge.hex;
+      const selected = isSwatchSelectedOnActiveChannel(
+        this.colorChannel,
+        isPrimary,
+        isAccent
+      );
+      badge.txt.setText(
+        formatColorSlotBadge({
+          channel: this.colorChannel,
+          isPrimary,
+          isAccent,
+        })
+      );
+      badge.txt.setColor(
+        resolveSwatchContrast(badge.hex, { selected }).labelCss
+      );
     }
   }
 
@@ -2181,26 +2457,40 @@ export class LockerScene extends Phaser.Scene {
     const cardBg = uiPanel(this, 0, 0, 170, 104, borderCol, 'card');
     item.add(cardBg);
 
-    const img = this.add.image(0, -17, iconTex);
+    // Weapon icon is nudged up and capped slightly smaller so the name block can
+    // use two full lines without colliding with the charge-badge row.
+    const img = this.add.image(0, -22, iconTex);
     const maxDim = Math.max(img.width, img.height, 1);
-    img.setScale(Math.min(HD_SCALE * 1.12, 68 / maxDim));
+    img.setScale(Math.min(HD_SCALE * 1.12, 56 / maxDim));
     item.add(img);
 
-    const shortTitle = title.length > 24 ? `${title.slice(0, 23)}…` : title;
+    // Weapon names wrap onto up to two BALANCED lines instead of being sliced at
+    // 24 characters with an ellipsis. This is what previously rendered
+    // `HYDRA-4 MICRO-MISSILE P…`, `MK-14 TRACKER SMART-C…`,
+    // `GAU-8 VULCAN ROTARY GA…`, `MURAMASA GUNBLADE REVO…` and
+    // `CHAMPIONSHIP BOXING GLOV…`; all five now show in full.
+    const nameLines = balanceTwoLines(title, 24);
+    const singleLine = nameLines.length <= 1;
     const nameTxt = this.add
-      .text(0, 19, shortTitle, {
+      .text(0, singleLine ? 16 : 9, toMultiline(nameLines), {
         fontFamily: '"Trebuchet MS", sans-serif',
-        fontSize: title.length > 18 ? '9.8px' : '11px',
+        fontSize: singleLine ? (title.length > 18 ? '9.8px' : '11px') : '9.5px',
         fontStyle: 'bold',
         color: '#ffffff',
         align: 'center',
+        lineSpacing: 1,
         resolution: 2,
       })
-      .setOrigin(0.5);
+      .setOrigin(0.5, singleLine ? 0.5 : 0);
+    // Final safety net: if a name is still wider than the card, shrink the glyphs
+    // rather than truncate them. Nothing in ARSENAL ever ends in `…` again.
+    if (nameTxt.width > 158) {
+      nameTxt.setScale(158 / nameTxt.width);
+    }
     item.add(nameTxt);
 
     const badgeTxt = this.add
-      .text(0, 36, selected ? `★ PREVIEWING (${barLabel})` : `${barLabel} • TEST`, {
+      .text(0, 41, selected ? `★ PREVIEWING (${barLabel})` : `${barLabel} • TEST`, {
         fontFamily: '"Trebuchet MS", sans-serif',
         fontSize: '10px',
         fontStyle: 'bold',
@@ -2455,7 +2745,6 @@ export class LockerScene extends Phaser.Scene {
     hit.on('pointerdown', () => {
       sound.playClick();
       this.activeTab = id;
-      this.animateNextGridCascade = true;
       if (id !== 'shape') this.previewOverrideShape = null;
       if (id !== 'skin') this.previewOverrideSkin = null;
       if (id !== 'aura') this.previewOverrideAura = null;

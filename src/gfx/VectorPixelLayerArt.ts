@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { ArenaId } from '../types';
 import { packProceduralCanvas } from './ProceduralTextures';
+import { SAFE_BRACKET_PROFILE, biomeKitForArena } from './BiomeKits';
 
 const BAYER_4X4 = [
   [0, 8, 2, 10],
@@ -3828,29 +3829,74 @@ export function ensureStagePlatformSupportPack(
   }
 
   // 2) Load-Bearing Column Capital / Under-Deck Corbel Bracket (112 x 36)
+  //
+  // Pillar 3 — this bracket used to be a downward-tapering trapezoid
+  // (`(6,4) -> (w-6,4) -> (w-20,h-4) -> (20,h-4)`), i.e. 100px wide at the top
+  // narrowing to 72px at the bottom. Mounted under every deck column in every
+  // arena, that taper read as a row of `▼` spikes hanging beneath platforms that
+  // fighters walk straight through unharmed — the exact defect reported on Void
+  // Station, Astral Vault and Earth Core Mantle.
+  //
+  // It is now a machined corbel: **vertical sides** with only a symmetric 45-degree
+  // corner chamfer. Biomes differ in colour, trim, chevrons and rivets, never in
+  // silhouette, so no kit can drift back into a wedge. `isSpikeFreeBracket` in
+  // `BiomeKits.ts` pins this and the arena audit suite asserts it fleet-wide.
   const capitalKey = `vpx_sup_capital_${arenaId}`;
   if (!scene.textures.exists(capitalKey)) {
-    packProceduralCanvas(scene, capitalKey, 112, 36, (ctx, w, h) => {
+    const kit = biomeKitForArena(arenaId);
+    const bp = SAFE_BRACKET_PROFILE;
+    const ti = bp.topInset;
+    const bi = bp.bottomInset;
+    const ch = bp.chamfer;
+    packProceduralCanvas(scene, capitalKey, bp.width, bp.height, (ctx, w, h) => {
+      const top = 4;
+      const bot = h - 4;
+      // Vertical-sided outline with 45-degree chamfers cut into the bottom corners.
+      const trace = (): void => {
+        ctx.beginPath();
+        ctx.moveTo(ti, top);
+        ctx.lineTo(w - ti, top);
+        ctx.lineTo(w - bi, bot - ch);
+        ctx.lineTo(w - bi - ch, bot);
+        ctx.lineTo(bi + ch, bot);
+        ctx.lineTo(bi, bot - ch);
+        ctx.closePath();
+      };
+
       ctx.fillStyle = pal.conduitMid;
-      ctx.beginPath();
-      ctx.moveTo(6, 4);
-      ctx.lineTo(w - 6, 4);
-      ctx.lineTo(w - 20, h - 4);
-      ctx.lineTo(20, h - 4);
-      ctx.closePath();
+      trace();
       ctx.fill();
 
       applyVectorPixelHybridPass(ctx, w, h, 124, 12, 2);
 
-      pxRect(ctx, 16, 8, w - 32, 4, pal.accentSecondary);
+      // Top bearing plate: the surface the deck actually rests on.
+      pxRect(ctx, ti + 6, top + 4, w - (ti + 6) * 2, 4, kit.edgeTrim);
+
+      // Recessed safety chevrons in the corners, orbital and industrial kits only.
+      if (kit.chevron) {
+        ctx.fillStyle = kit.chevron;
+        for (const dir of [-1, 1]) {
+          const cx = dir < 0 ? ti + 12 : w - ti - 12;
+          ctx.beginPath();
+          ctx.moveTo(cx - 5, top + 12);
+          ctx.lineTo(cx + 5, top + 12);
+          ctx.lineTo(cx, top + 21);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // Riveted struts, only for kits that specify a spacing.
+      if (kit.rivetSpacingPx > 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
+        for (let rx = ti + 16; rx < w - ti - 10; rx += kit.rivetSpacingPx) {
+          ctx.fillRect(rx, bot - 12, 3, 3);
+        }
+      }
+
       ctx.strokeStyle = '#070914';
       ctx.lineWidth = 3.5;
-      ctx.beginPath();
-      ctx.moveTo(6, 4);
-      ctx.lineTo(w - 6, 4);
-      ctx.lineTo(w - 20, h - 4);
-      ctx.lineTo(20, h - 4);
-      ctx.closePath();
+      trace();
       ctx.stroke();
     });
   }

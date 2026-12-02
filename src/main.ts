@@ -4,6 +4,7 @@ import { BootScene } from './scenes/BootScene';
 import { LockerScene } from './scenes/LockerScene';
 import { MenuScene } from './scenes/MenuScene';
 import { UIScene } from './scenes/UIScene';
+import { getPhysicsTuning } from './systems/PhysicsTuning';
 
 // Aspect-matched 1080p Full-HD WebGL backbuffer: razor-sharp anti-aliased vector rendering
 // across 1080p/1440p/Retina screens while keeping fill-rate lean (~2.0M px) for 90–144+ FPS!
@@ -42,7 +43,21 @@ const config: Phaser.Types.Core.GameConfig = {
   physics: {
     default: 'matter',
     matter: {
-      gravity: { x: 0, y: 1.12 },
+      // Single source of truth. This used to hardcode 1.12 while BattleScene
+      // re-applied `gravityY` (1.04) on round start, so menus and battle ran
+      // under two different gravities and any tuning change silently diverged.
+      gravity: { x: 0, y: getPhysicsTuning().gravityY },
+      // Deliberately left OFF. Matter's sleeping cannot be woken by this game's
+      // own control path: `Body.applyForce` and `Body.setVelocity` (the only two
+      // ways a fighter is moved) accumulate state without clearing `isSleeping`,
+      // while `Engine.update` skips gravity AND integration for sleeping bodies
+      // (phaser.js:178806, 178828). `Sleeping.afterCollisions` only wakes a body
+      // when the *other* body is non-static and above the motion threshold, and
+      // the arena floor/platforms are static. Net effect of enabling it: a
+      // fighter that stands still for `sleepThreshold` ticks sleeps, then ignores
+      // every jump/dash input forever. Resting behaviour is instead handled by an
+      // explicit settle pass that zeroes residual velocity once a body has stayed
+      // under `isRestingVelocity` for `SETTLE_TICKS` (see WeaponSystem pickups).
       enableSleeping: false,
     },
   },

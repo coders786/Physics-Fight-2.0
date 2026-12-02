@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { HD_SCALE } from '../gfx/ProceduralTextures';
 import { getPhysicsTuning } from './PhysicsTuning';
+import { graphicsBudget, type GraphicsBudget } from './GraphicsQuality';
 
 interface ActiveVfxSprite {
   spr: Phaser.GameObjects.Image;
@@ -20,17 +21,47 @@ interface ActiveVfxSprite {
   lastFlipIdx?: number;
 }
 
+/**
+ * Ultra ceilings. These are the *upper bound* the pools are ever allowed to grow
+ * to; the live cap comes from the graphics preset (pillar 8), so a Battery Saver
+ * device runs a strictly smaller budget without any call site changing.
+ */
 const MAX_ACTIVE_VFX = 185;
 const MAX_ACTIVE_POPUPS = 2;
+/** Ceiling on simultaneously expanding shockwave rings (also the free-list cap). */
+const MAX_ACTIVE_RINGS = 12;
+
+/**
+ * Phaser `shake()` intensity that maps to full (1.0) trauma.
+ *
+ * Chosen from the loudest intensity actually authored in the codebase — the anvil
+ * meteor slam at 0.025 — so no existing call site can saturate the trauma curve and
+ * the quieter ones (shield tap 0.006, wall bonk 0.012) land proportionally lower.
+ */
+export const SHAKE_INTENSITY_FULL_TRAUMA = 0.025;
 
 export class JuiceManager {
   private scene: Phaser.Scene;
+  /**
+   * Live VFX budget for the active graphics preset (pillar 8).
+   *
+   * Read through a getter rather than snapshotted once at construction, because the
+   * player can change preset mid-match from the pause menu and the caps must follow
+   * on the very next effect instead of after a scene restart.
+   */
+  private get budget(): GraphicsBudget {
+    return graphicsBudget();
+  }
+
   private activePopups = 0;
   private vfx: ActiveVfxSprite[] = [];
   private spritePool: Phaser.GameObjects.Image[] = [];
   private popups: Phaser.GameObjects.Text[] = [];
   private popupFreePool: Phaser.GameObjects.Text[] = [];
   private lastMinorPopupAtMs = -9999;
+  /** Recycled expanding shockwave rings (see `spawnShockwaveRing`). */
+  private ringFreePool: Phaser.GameObjects.Image[] = [];
+  private activeRings = 0;
   public onGlarePulse?: (amount: number, tint?: number) => void;
 
   constructor(scene: Phaser.Scene) {
@@ -68,7 +99,7 @@ export class JuiceManager {
 
     // Zero-allocation pooled sprite acquisition (recycles inactive or oldest quad!)
     let spr: Phaser.GameObjects.Image;
-    if (this.vfx.length >= MAX_ACTIVE_VFX) {
+    if (this.vfx.length >= Math.min(MAX_ACTIVE_VFX, this.budget.maxActiveVfx)) {
       const oldest = this.vfx.shift()!;
       spr = oldest.spr;
       spr.setTexture(opts.tex, opts.frame);
@@ -152,7 +183,7 @@ export class JuiceManager {
       if (p.ageMs >= p.lifeMs || !p.spr.active) {
         if (p.spr && p.spr.scene === this.scene) {
           p.spr.setVisible(false).setActive(false).setFlipY(false).clearTint();
-          if (this.spritePool.length < MAX_ACTIVE_VFX) {
+          if (this.spritePool.length < Math.min(MAX_ACTIVE_VFX, this.budget.maxActiveVfx)) {
             this.spritePool.push(p.spr);
           } else {
             p.spr.destroy();
@@ -211,7 +242,7 @@ export class JuiceManager {
       this.lastMinorPopupAtMs = now;
     }
     // Retire oldest popup into the reusable pool (#014) so rapid hits never allocate/GC!
-    while (this.popups.length >= MAX_ACTIVE_POPUPS) {
+    while (this.popups.length >= Math.min(MAX_ACTIVE_POPUPS, this.budget.maxActivePopups)) {
       const oldest = this.popups.shift();
       if (oldest && oldest.active) {
         this.scene.tweens.killTweensOf(oldest);
@@ -409,7 +440,16 @@ export class JuiceManager {
     }
   }
 
-  dustPuff(x: number, y: number, dirX = 0, scale = 0.85): void {
+  /**
+   * Landing / skid dust puff.
+   *
+   * Pillar 6 — `tint` makes the puff material-matched: metallic grey sparks on
+   * steel, stone-and-gold dust on astral marble, hot ember puffs on basalt. Callers
+   * read the colour from the arena's `BiomeArtKit.dust` rather than picking one, so
+   * the feedback always agrees with the surface the fighter actually landed on.
+   * Omitting it keeps the previous neutral dust for the many non-landing call sites.
+   */
+  dustPuff(x: number, y: number, dirX = 0, scale = 0.85, tint?: number): void {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     const hasPxDust = this.scene.textures.exists('px_dust_0');
     this.spawnVfx({
@@ -426,6 +466,7 @@ export class JuiceManager {
       endScale: scale * 1.18,
       startAlpha: 0.95,
       depth: 29,
+      tint,
     });
   }
 
@@ -1083,10 +1124,125 @@ export class JuiceManager {
     });
   }
 
-  shake(intensity = 0.012, duration = 140): void {
-    if (this.scene.sys.isActive()) {
-      this.scene.cameras.main.shake(duration, intensity, false);
+  /**
+   * Pillar 2 — trauma shake hook.
+   *
+   * `BattleScene` installs this and owns the trauma accumulator, because shake must
+   * be applied to the *render transform only*. Keeping the state there is what
+   * guarantees physics, hitboxes and aiming never see a shake offset.
+   */
+  public onTrauma?: (
+    amount: number,
+    opts?: { kickDirX?: number; kickDirY?: number; zoomPunch?: boolean }
+  ) => void;
+
+  /**
+   * Add screen trauma directly, in trauma units (0..1, see `CameraRig`).
+   *
+   * Prefer this over `shake()` for the events the brief calibrates by name:
+   * explosions, `PERFECT PARRY!!`, heavy wall-splats and `K.O.!!` launches.
+   */
+  trauma(
+    amount: number,
+    opts: { kickDirX?: number; kickDirY?: number; zoomPunch?: boolean } = {}
+  ): void {
+    this.onTrauma?.(amount, opts);
+  }
+
+  /**
+   * Legacy shake entry point, retained so the 21 existing call sites across
+   * `BattleScene` and `WeaponSystem` keep working unchanged.
+   *
+   * This no longer calls Phaser's `cameras.main.shake`. That implementation samples
+   * `Math.random()` every frame, which reads as a jagged strobe and — worse — shakes
+   * `cam.worldView` itself, so a hard hit could jitter the cull rect and flip a
+   * fighter to "off screen" and spawn a phantom radar arrow. Trauma is smooth
+   * continuous noise applied purely at render time.
+   *
+   * `intensity` was authored in Phaser's units (roughly 0.006 for a shield tap up to
+   * 0.025 for an anvil meteor slam), so it is mapped onto trauma against the loudest
+   * value actually used in the codebase. `duration` is intentionally ignored: trauma
+   * owns its own decay curve, and honouring a per-call duration would let a short
+   * call truncate a big jolt that is still settling.
+   */
+  shake(intensity = 0.012, _duration = 140): void {
+    const t = Math.max(0, Math.min(1, intensity / SHAKE_INTENSITY_FULL_TRAUMA));
+    if (t > 0) this.trauma(t);
+  }
+
+  /**
+   * Pooled expanding shockwave ring.
+   *
+   * Blast perimeters used to allocate a fresh `Image`, run one tween, then
+   * `destroy()` on every single explosion. During a TNT chain, a Solar Supernova
+   * or a piano barrage that is dozens of create/destroy cycles per second inside
+   * the combat loop — exactly the allocation churn that shows up as GC hitches.
+   * Rings are now recycled from a bounded free list, so steady-state combat runs
+   * with zero ring allocation.
+   */
+  spawnShockwaveRing(opts: {
+    x: number;
+    y: number;
+    tint?: number;
+    startScale: number;
+    endScale: number;
+    startAlpha?: number;
+    durationMs?: number;
+    depth?: number;
+    textureKey?: string;
+  }): Phaser.GameObjects.Image | null {
+    if (!Number.isFinite(opts.x) || !Number.isFinite(opts.y)) return null;
+    if (!this.scene.sys.isActive()) return null;
+
+    const key = opts.textureKey ?? 'p_ring';
+    if (!this.scene.textures.exists(key)) return null;
+
+    let ring = this.ringFreePool.pop();
+    while (ring && !ring.active) ring = this.ringFreePool.pop();
+
+    if (!ring) {
+      if (this.activeRings >= Math.min(MAX_ACTIVE_RINGS, this.budget.maxActiveRings)) return null;
+      ring = this.scene.add.image(opts.x, opts.y, key);
+    } else {
+      ring.setTexture(key);
     }
+    this.activeRings++;
+
+    const startAlpha = opts.startAlpha ?? 0.92;
+    const durationMs = Math.max(40, opts.durationMs ?? 260);
+
+    ring
+      .setPosition(opts.x, opts.y)
+      .setTint(opts.tint ?? 0xffffff)
+      .setAlpha(startAlpha)
+      .setScale(opts.startScale)
+      .setRotation(0)
+      .setDepth(opts.depth ?? 32)
+      .setVisible(true)
+      .setBlendMode(Phaser.BlendModes.NORMAL);
+
+    this.scene.tweens.killTweensOf(ring);
+    this.scene.tweens.add({
+      targets: ring,
+      scaleX: opts.endScale,
+      scaleY: opts.endScale,
+      alpha: 0,
+      duration: durationMs,
+      ease: 'Cubic.easeOut',
+      onComplete: () => {
+        this.activeRings = Math.max(0, this.activeRings - 1);
+        if (!ring || !ring.active) return;
+        this.scene.tweens.killTweensOf(ring);
+        ring.setVisible(false).setAlpha(0);
+        if (this.ringFreePool.length < Math.min(MAX_ACTIVE_RINGS, this.budget.maxActiveRings)) {
+          this.ringFreePool.push(ring);
+        } else {
+          ring.destroy();
+        }
+      },
+    });
+
+    return ring;
   }
 
   clearAll(): void {
@@ -1107,5 +1263,10 @@ export class JuiceManager {
     }
     this.popupFreePool = [];
     this.activePopups = 0;
+    for (const r of this.ringFreePool) {
+      r.destroy();
+    }
+    this.ringFreePool = [];
+    this.activeRings = 0;
   }
 }

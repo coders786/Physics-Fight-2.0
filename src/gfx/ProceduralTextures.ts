@@ -2164,6 +2164,664 @@ export function getHandTexture(scene: Phaser.Scene, style: HandStyleId): string 
 
 export const HAT_ORIGIN_Y = 40 / 56;
 
+/**
+ * Draw a baked hat's art into an 84x56 logical hat canvas.
+ *
+ * Extracted from `getHatTexture` so the baker can run against a validating canvas in
+ * Node. It used to be a 900-line inline closure that only ever executed inside a
+ * browser, which is why a bad gradient stop or a negative radius could ship: tsc cannot
+ * see canvas argument validity, and no test ever ran this code. A hat whose bake throws
+ * kills the shop card loop at that hat, leaving the grid with every card before it and
+ * none after.
+ */
+export function drawBakedHatArt(
+  ctx: CanvasRenderingContext2D,
+  hat: HatId,
+  shape: ShapeId | 'boss_octa',
+  canvasW: number
+): void {
+  const cx = canvasW / 2; // 42
+  const baseY = 40; // Exact head crown contact line!
+  const geom = getShapeCrownGeometry(shape);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#070914';
+  ctx.lineWidth = 2.8;
+
+  // Subtle curved drop-shadow right under the hat's seating band so it grounds physically onto any head!
+  const drawCrownShadow = (halfW: number, drop = 3.5) => {
+    ctx.save();
+    ctx.fillStyle = 'rgba(5, 8, 18, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY + drop * 0.45, halfW, drop, 0, 0, Math.PI);
+    ctx.fill();
+    ctx.restore();
+  };
+
+  // Shape-conformed crown clip — hat only renders above the wearer's exact crown contour!
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx - 44, baseY + 44);
+  ctx.lineTo(cx - 44, baseY - 44);
+  traceShapeContourSpan(ctx, cx, baseY, 44, geom, 1, 8, true);
+  ctx.lineTo(cx + 44, baseY + 44);
+  ctx.closePath();
+  ctx.clip();
+
+  if (hat === 'crown') {
+    drawCrownShadow(22, 3.8);
+    // Crimson royal velvet inner cap dome
+    const vg = ctx.createRadialGradient(cx - 4, baseY - 14, 2, cx, baseY - 8, 20);
+    vg.addColorStop(0, '#ef4444');
+    vg.addColorStop(0.65, '#b91c1c');
+    vg.addColorStop(1, '#7f1d1d');
+    ctx.fillStyle = vg;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - 5, 18.5, 13, 0, Math.PI, Math.PI * 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Forged 24K royal gold 5-spire crown body
+    const cg = ctx.createLinearGradient(cx - 22, baseY - 28, cx + 22, baseY + 2);
+    cg.addColorStop(0, '#fef9c3');
+    cg.addColorStop(0.32, '#facc15');
+    cg.addColorStop(0.7, '#d97706');
+    cg.addColorStop(1, '#92400e');
+    ctx.fillStyle = cg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 21, baseY);
+    ctx.lineTo(cx - 24, baseY - 20);
+    ctx.lineTo(cx - 14, baseY - 11);
+    ctx.lineTo(cx - 8, baseY - 24);
+    ctx.lineTo(cx, baseY - 12);
+    ctx.lineTo(cx, baseY - 29);
+    ctx.lineTo(cx, baseY - 12);
+    ctx.lineTo(cx + 8, baseY - 24);
+    ctx.lineTo(cx + 14, baseY - 11);
+    ctx.lineTo(cx + 24, baseY - 20);
+    ctx.lineTo(cx + 21, baseY);
+    ctx.quadraticCurveTo(cx, baseY + 3.5, cx - 21, baseY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Center tall sovereign spire
+    ctx.beginPath();
+    ctx.moveTo(cx - 5.5, baseY - 12);
+    ctx.lineTo(cx, baseY - 29);
+    ctx.lineTo(cx + 5.5, baseY - 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Fitted ermine-trimmed curved crown headband hugging the brow (y = 37..43.5)
+    const ermine = ctx.createLinearGradient(0, baseY - 3, 0, baseY + 4);
+    ermine.addColorStop(0, '#ffffff');
+    ermine.addColorStop(1, '#cbd5e1');
+    ctx.fillStyle = ermine;
+    ctx.beginPath();
+    ctx.moveTo(cx - 22.5, baseY - 2.5);
+    ctx.quadraticCurveTo(cx, baseY - 5, cx + 22.5, baseY - 2.5);
+    ctx.lineTo(cx + 22, baseY + 3.2);
+    ctx.quadraticCurveTo(cx, baseY + 0.8, cx - 22, baseY + 3.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Spire pearls + faceted ruby/emerald/sapphire gems
+    for (const [px, py] of [
+      [cx - 24, baseY - 21.5],
+      [cx - 8, baseY - 25.5],
+      [cx, baseY - 30.5],
+      [cx + 8, baseY - 25.5],
+      [cx + 24, baseY - 21.5],
+    ]) {
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath();
+      ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    for (const [gx, gy, col, r] of [
+      [cx, baseY - 9.5, '#ef4444', 3.1],
+      [cx - 12, baseY - 7.5, '#10b981', 2.3],
+      [cx + 12, baseY - 7.5, '#3b82f6', 2.3],
+    ] as const) {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(gx, gy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 9.5, 3.0, '#fef08a', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 24, geom, '#d97706', INK);
+  } else if (hat === 'headband') {
+    // Flowing twin-tailed crimson hachimaki headband wrapping snugly around the forehead (y = 35..45)!
+    const clothG = ctx.createLinearGradient(0, baseY - 7, 0, baseY + 6);
+    clothG.addColorStop(0, '#fb7185');
+    clothG.addColorStop(0.45, '#e11d48');
+    clothG.addColorStop(1, '#881337');
+    ctx.fillStyle = clothG;
+
+    // Twin wind-whipped knot tails on the left
+    ctx.beginPath();
+    ctx.moveTo(cx - 21, baseY - 2);
+    ctx.quadraticCurveTo(cx - 33, baseY - 12, cx - 40, baseY - 7);
+    ctx.lineTo(cx - 37, baseY - 1);
+    ctx.quadraticCurveTo(cx - 30, baseY - 3, cx - 22, baseY + 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(cx - 22, baseY + 1);
+    ctx.quadraticCurveTo(cx - 32, baseY + 2, cx - 39, baseY + 9);
+    ctx.lineTo(cx - 34, baseY + 12);
+    ctx.quadraticCurveTo(cx - 27, baseY + 7, cx - 20, baseY + 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Contoured wrap-around cloth band (grips down at temples y = baseY + 5!)
+    ctx.fillStyle = clothG;
+    ctx.beginPath();
+    ctx.moveTo(cx - 26, baseY + 5);
+    ctx.quadraticCurveTo(cx - 26, baseY - 5, cx, baseY - 6.5);
+    ctx.quadraticCurveTo(cx + 26, baseY - 5, cx + 26, baseY + 5);
+    ctx.lineTo(cx + 24, baseY + 8.5);
+    ctx.quadraticCurveTo(cx, baseY + 2.5, cx - 24, baseY + 8.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed stainless forehead guard plate + 4 corner rivets + engraved combat emblem
+    const plateG = ctx.createLinearGradient(cx - 12, baseY - 5, cx + 12, baseY + 4);
+    plateG.addColorStop(0, '#f8fafc');
+    plateG.addColorStop(0.5, '#cbd5e1');
+    plateG.addColorStop(1, '#64748b');
+    ctx.fillStyle = plateG;
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.roundRect(cx - 12.5, baseY - 4.8, 25, 8.2, 2.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#0f172a';
+    for (const [rx, ry] of [
+      [-9.8, -2.4],
+      [9.8, -2.4],
+      [-9.8, 1.0],
+      [9.8, 1.0],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(cx + rx, baseY + ry, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 5, baseY - 0.7);
+    ctx.lineTo(cx + 5, baseY - 0.7);
+    ctx.stroke();
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 0.7, 2.6, '#cbd5e1', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 26, geom, '#e11d48', INK);
+  } else if (hat === 'straw_hat') {
+    drawCrownShadow(26, 4.2);
+    // Dark underside shade of curved wide bamboo-straw brim
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY + 0.5, 35, 6.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Woven golden straw dome
+    const sg = ctx.createLinearGradient(0, baseY - 24, 0, baseY);
+    sg.addColorStop(0, '#fef08a');
+    sg.addColorStop(0.55, '#eab308');
+    sg.addColorStop(1, '#a16207');
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.arc(cx, baseY - 2, 19.5, Math.PI, Math.PI * 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Subtle woven straw cross-ribbing
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, baseY - 2, 18.5, Math.PI, Math.PI * 2);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(120, 53, 15, 0.35)';
+    ctx.lineWidth = 1.2;
+    for (let ox = -16; ox <= 16; ox += 5.5) {
+      ctx.beginPath();
+      ctx.moveTo(cx + ox, baseY - 22);
+      ctx.quadraticCurveTo(cx + ox * 1.15, baseY - 10, cx + ox * 1.25, baseY);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Crimson silk ribbon band
+    const rg = ctx.createLinearGradient(0, baseY - 9, 0, baseY - 2);
+    rg.addColorStop(0, '#f43f5e');
+    rg.addColorStop(1, '#9f1239');
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.roundRect(cx - 19, baseY - 8.5, 38, 6.2, 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Top woven golden brim curving gracefully down at tips
+    ctx.fillStyle = sg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 35.5, baseY + 1.5);
+    ctx.quadraticCurveTo(cx, baseY - 5.5, cx + 35.5, baseY + 1.5);
+    ctx.quadraticCurveTo(cx, baseY + 4.8, cx - 35.5, baseY + 1.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 2, 3.0, '#eab308', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 35, geom, '#a16207', INK);
+  } else if (hat === 'halo') {
+    // Subtle forged-gold brow circlet gripping the crown + radiant levitating celestial ring above!
+    const bg = ctx.createLinearGradient(cx - 16, 0, cx + 16, 0);
+    bg.addColorStop(0, '#b45309');
+    bg.addColorStop(0.5, '#fef08a');
+    bg.addColorStop(1, '#b45309');
+    ctx.fillStyle = bg;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(cx - 16, baseY + 2);
+    ctx.quadraticCurveTo(cx, baseY - 2.5, cx + 16, baseY + 2);
+    ctx.lineTo(cx + 15, baseY + 5);
+    ctx.quadraticCurveTo(cx, baseY + 0.8, cx - 15, baseY + 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - 2.5);
+    ctx.lineTo(cx + 3, baseY + 1);
+    ctx.lineTo(cx, baseY + 4.5);
+    ctx.lineTo(cx - 3, baseY + 1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Outer golden aura + solid beveled ring floating at baseY - 16
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
+    ctx.lineWidth = 9.5;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#070914';
+    ctx.lineWidth = 6.8;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 3.8;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - 16.8, 22.5, 6.6, 0, Math.PI * 1.12, Math.PI * 1.88);
+    ctx.stroke();
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 16, 2.8, '#fef08a', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 23, geom, '#b45309', INK);
+  } else if (hat === 'viking') {
+    drawCrownShadow(23, 3.8);
+    // Curved ivory-to-charcoal bull horns with horn rings
+    [-1, 1].forEach((dir) => {
+      const hornG = ctx.createLinearGradient(cx + dir * 14, baseY - 8, cx + dir * 34, baseY - 28);
+      hornG.addColorStop(0, '#e2e8f0');
+      hornG.addColorStop(0.65, '#fef9c3');
+      hornG.addColorStop(1, '#475569');
+      ctx.fillStyle = hornG;
+      ctx.beginPath();
+      ctx.moveTo(cx + dir * 16, baseY - 3);
+      ctx.quadraticCurveTo(cx + dir * 35, baseY - 5, cx + dir * 33, baseY - 27);
+      ctx.quadraticCurveTo(cx + dir * 25, baseY - 13, cx + dir * 14, baseY - 12);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    });
+
+    // Forged steel spangenhelm dome + central crest ridge
+    const hg = ctx.createLinearGradient(0, baseY - 22, 0, baseY + 2);
+    hg.addColorStop(0, '#cbd5e1');
+    hg.addColorStop(0.5, '#64748b');
+    hg.addColorStop(1, '#1e293b');
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.arc(cx, baseY, 20.5, Math.PI, Math.PI * 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass central spangen band + curved riveted brow rim + short nasal guard!
+    const brassG = ctx.createLinearGradient(cx - 22, 0, cx + 22, 0);
+    brassG.addColorStop(0, '#92400e');
+    brassG.addColorStop(0.5, '#facc15');
+    brassG.addColorStop(1, '#92400e');
+    ctx.fillStyle = brassG;
+    ctx.fillRect(cx - 2.6, baseY - 20.5, 5.2, 19);
+    ctx.strokeRect(cx - 2.6, baseY - 20.5, 5.2, 19);
+
+    ctx.beginPath();
+    ctx.moveTo(cx - 22.5, baseY + 2.5);
+    ctx.quadraticCurveTo(cx, baseY - 2.2, cx + 22.5, baseY + 2.5);
+    ctx.lineTo(cx + 21.5, baseY - 2.8);
+    ctx.quadraticCurveTo(cx, baseY - 6.8, cx - 21.5, baseY - 2.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Short nasal bridge bar
+    ctx.fillRect(cx - 2.4, baseY - 1, 4.8, 6.2);
+    ctx.strokeRect(cx - 2.4, baseY - 1, 4.8, 6.2);
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 6, 2.8, '#facc15', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 23, geom, '#64748b', INK);
+  } else if (hat === 'samurai_kabuto') {
+    drawCrownShadow(24, 4.0);
+    // Flared crimson-laced shikoro neck/temple guards wrapping down around sides (y = 32..48)!
+    [-1, 1].forEach((dir) => {
+      const sg = ctx.createLinearGradient(0, baseY - 8, 0, baseY + 8);
+      sg.addColorStop(0, '#dc2626');
+      sg.addColorStop(1, '#7f1d1d');
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.moveTo(cx + dir * 16, baseY - 9);
+      ctx.lineTo(cx + dir * 32, baseY + 4);
+      ctx.lineTo(cx + dir * 28, baseY + 8.5);
+      ctx.lineTo(cx + dir * 17, baseY + 3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    });
+
+    // Lacquered obsidian iron suji-kabuto bowl + fukigaeshi brow peak
+    const kg = ctx.createLinearGradient(0, baseY - 22, 0, baseY + 2);
+    kg.addColorStop(0, '#475569');
+    kg.addColorStop(0.45, '#1e293b');
+    kg.addColorStop(1, '#090d16');
+    ctx.fillStyle = kg;
+    ctx.beginPath();
+    ctx.arc(cx, baseY, 20.5, Math.PI, Math.PI * 2);
+    ctx.quadraticCurveTo(cx, baseY + 3.5, cx - 20.5, baseY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Gilded brass kuwagata crescent horns Maedate crest + crimson sun jewel
+    const goldG = ctx.createLinearGradient(0, baseY - 34, 0, baseY - 8);
+    goldG.addColorStop(0, '#fef08a');
+    goldG.addColorStop(0.55, '#eab308');
+    goldG.addColorStop(1, '#a16207');
+    ctx.fillStyle = goldG;
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - 9);
+    ctx.quadraticCurveTo(cx - 20, baseY - 12, cx - 25, baseY - 32);
+    ctx.quadraticCurveTo(cx - 12, baseY - 18, cx, baseY - 16);
+    ctx.quadraticCurveTo(cx + 12, baseY - 18, cx + 25, baseY - 32);
+    ctx.quadraticCurveTo(cx + 20, baseY - 12, cx, baseY - 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.arc(cx, baseY - 12, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 12, 3.0, '#fef08a', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 24, geom, '#1e293b', INK);
+  } else if (hat === 'wizard_hat') {
+    drawCrownShadow(26, 4.2);
+    // Dark underside of curved sorcerer brim
+    ctx.fillStyle = '#1e1b4b';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY + 0.5, 32, 6.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Curved astral indigo velvet cone + creased wizard tip
+    const wg = ctx.createLinearGradient(cx - 18, baseY - 34, cx + 18, baseY);
+    wg.addColorStop(0, '#818cf8');
+    wg.addColorStop(0.5, '#4f46e5');
+    wg.addColorStop(1, '#1e1b4b');
+    ctx.fillStyle = wg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 20, baseY - 1);
+    ctx.quadraticCurveTo(cx - 9, baseY - 24, cx + 17, baseY - 34);
+    ctx.quadraticCurveTo(cx + 7, baseY - 19, cx + 20, baseY - 1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Embroidered golden star + leather & brass buckle sash
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(cx - 18.5, baseY - 7.5, 37, 5.5);
+    ctx.strokeRect(cx - 18.5, baseY - 7.5, 37, 5.5);
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(cx - 4.5, baseY - 8.5, 9, 7.5);
+    ctx.strokeRect(cx - 4.5, baseY - 8.5, 9, 7.5);
+    ctx.fillStyle = '#1e1b4b';
+    ctx.fillRect(cx - 2, baseY - 6.2, 4, 3);
+
+    // Swept top velvet brim hugging the brow
+    ctx.fillStyle = wg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 33, baseY + 1.5);
+    ctx.quadraticCurveTo(cx, baseY - 5.2, cx + 33, baseY + 1.5);
+    ctx.quadraticCurveTo(cx, baseY + 4.5, cx - 33, baseY + 1.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    drawShapeCrestEmblem(ctx, shape, cx, baseY - 6.5, 3.0, '#facc15', INK);
+  ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 32, geom, '#4f46e5', INK);
+  } else if (hat === 'cyber_headphones') {
+    // Contoured carbon-fiber padded headband (arches over crown y=40 and clamps temples down to y=50!)
+    ctx.strokeStyle = '#070914';
+    ctx.lineWidth = 8.4;
+    ctx.beginPath();
+    ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.04, Math.PI * 1.96);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 4.8;
+    ctx.beginPath();
+    ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.04, Math.PI * 1.96);
+    ctx.stroke();
+
+    // Glowing neon cyan headband accent strip
+    ctx.strokeStyle = '#00f5d4';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.18, Math.PI * 1.82);
+    ctx.stroke();
+
+    // Articulated side yokes + angled cushioned DJ earcups hugging left/right sides of the head!
+    ctx.strokeStyle = '#070914';
+    ctx.lineWidth = 2.4;
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.translate(cx + side * 26.5, baseY + 5);
+      ctx.rotate(side * -0.10);
+      // Soft inner memory-foam cushion
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.roundRect(-side * 2 - 4, -8.5, 8, 17, 3.5);
+      ctx.fill();
+      ctx.stroke();
+      // Anodized outer shell
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.roundRect(-5, -9.5, 10, 19, 4.5);
+      ctx.fill();
+      ctx.stroke();
+      // Neon magenta LED equalizer bar
+      ctx.fillStyle = '#ff2a85';
+      ctx.beginPath();
+      ctx.roundRect(-2, -5.5, 4, 11, 1.8);
+      ctx.fill();
+      ctx.restore();
+    }
+  } else if (hat === 'astronaut_helm') {
+    drawCrownShadow(23, 3.8);
+    // Twin telemetry antennae with cyan beacon tips
+    ctx.lineWidth = 2.4;
+    for (const side of [-1, 1]) {
+      ctx.strokeStyle = '#070914';
+      ctx.beginPath();
+      ctx.moveTo(cx + side * 19, baseY - 12);
+      ctx.lineTo(cx + side * 24, baseY - 26);
+      ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(cx + side * 24, baseY - 26, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Glossy NASA composite EVA helmet dome + anodized aluminum brow collar
+    const shellG = ctx.createLinearGradient(0, baseY - 24, 0, baseY + 4);
+    shellG.addColorStop(0, '#ffffff');
+    shellG.addColorStop(0.65, '#e2e8f0');
+    shellG.addColorStop(1, '#94a3b8');
+    ctx.fillStyle = shellG;
+    ctx.beginPath();
+    ctx.arc(cx, baseY, 21.5, Math.PI, Math.PI * 2);
+    ctx.lineTo(cx + 21.5, baseY + 3.5);
+    ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 21.5, baseY + 3.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Gold-iridescent curved solar visor shield
+    const vg = ctx.createLinearGradient(cx - 15, baseY - 17, cx + 15, baseY - 2);
+    vg.addColorStop(0, '#fef9c3');
+    vg.addColorStop(0.45, '#f59e0b');
+    vg.addColorStop(1, '#9a3412');
+    ctx.fillStyle = vg;
+    ctx.beginPath();
+    ctx.roundRect(cx - 15.5, baseY - 15.5, 31, 12, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.65)';
+    ctx.beginPath();
+    ctx.ellipse(cx - 6, baseY - 11.5, 5.5, 1.8, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (hat === 'chef_toque') {
+    drawCrownShadow(19, 3.4);
+    // Fluffy 5-lobe French Master Chef pleated toque blanche
+    const puffG = ctx.createLinearGradient(0, baseY - 33, 0, baseY);
+    puffG.addColorStop(0, '#ffffff');
+    puffG.addColorStop(0.7, '#f1f5f9');
+    puffG.addColorStop(1, '#cbd5e1');
+    ctx.fillStyle = puffG;
+    for (const [ox, oy, r] of [
+      [-13, baseY - 17, 8.5],
+      [13, baseY - 17, 8.5],
+      [-7, baseY - 22, 9.5],
+      [7, baseY - 22, 9.5],
+      [0, baseY - 24, 10.5],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(cx + ox, oy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = puffG;
+    ctx.beginPath();
+    ctx.moveTo(cx - 17.5, baseY - 16);
+    ctx.lineTo(cx + 17.5, baseY - 16);
+    ctx.lineTo(cx + 18.5, baseY + 1.5);
+    ctx.quadraticCurveTo(cx, baseY - 1.5, cx - 18.5, baseY + 1.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Pleat crease lines
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
+    ctx.lineWidth = 1.4;
+    for (const px of [-9, -3, 3, 9]) {
+      ctx.beginPath();
+      ctx.moveTo(cx + px, baseY - 18);
+      ctx.lineTo(cx + px * 0.9, baseY - 5);
+      ctx.stroke();
+    }
+
+    // Fitted gourmet crimson-piped sweatband hugging the brow
+    ctx.strokeStyle = '#070914';
+    ctx.lineWidth = 2.5;
+    ctx.fillStyle = '#e11d48';
+    ctx.beginPath();
+    ctx.moveTo(cx - 19, baseY - 3.5);
+    ctx.quadraticCurveTo(cx, baseY - 6, cx + 19, baseY - 3.5);
+    ctx.lineTo(cx + 19, baseY + 2.2);
+    ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 19, baseY + 2.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else if (hat === 'jester_cap') {
+    drawCrownShadow(21, 3.6);
+    // Tailored twin-horned crimson & royal-violet court jester hood + brass bells!
+    const drawLobe = (dir: -1 | 1, topCol: string, botCol: string) => {
+      const lg = ctx.createLinearGradient(cx, baseY - 28, cx + dir * 30, baseY);
+      lg.addColorStop(0, topCol);
+      lg.addColorStop(1, botCol);
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.moveTo(cx, baseY);
+      ctx.quadraticCurveTo(cx + dir * 9, baseY - 26, cx + dir * 31, baseY - 17);
+      ctx.quadraticCurveTo(cx + dir * 21, baseY - 9, cx + dir * 19.5, baseY + 1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.arc(cx + dir * 32, baseY - 16, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    };
+    drawLobe(-1, '#fb7185', '#be123c');
+    drawLobe(1, '#a855f7', '#581c87');
+
+    // Curved golden scalloped brow band hugging the head
+    const bg = ctx.createLinearGradient(0, baseY - 5, 0, baseY + 3);
+    bg.addColorStop(0, '#fef08a');
+    bg.addColorStop(1, '#d97706');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.moveTo(cx - 20.5, baseY + 2.5);
+    ctx.quadraticCurveTo(cx, baseY - 2.0, cx + 20.5, baseY + 2.5);
+    ctx.lineTo(cx + 20, baseY - 3.5);
+    ctx.quadraticCurveTo(cx, baseY - 7.0, cx - 20, baseY - 3.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  ctx.restore();
+  } else {
+    drawHyperStylizedHat(ctx, hat, cx, baseY, drawCrownShadow, shape);
+  }
+}
+
 export function getHatTexture(scene: Phaser.Scene, hat: HatId, shape: ShapeId | 'boss_octa' = 'square'): string | null {
   if (hat === 'none') return null;
   const key = `hat_px_${hat}_${shape}`;
@@ -2172,646 +2830,7 @@ export function getHatTexture(scene: Phaser.Scene, hat: HatId, shape: ShapeId | 
   // Standardized 84x56 logical (168x112 QHD) canvas with Curved Crown Contact Line at y = 40!
   // Everything above y = 40 rises above the crown; y = 40..50 hugs/grips the temples & brow!
   makeHDCanvas(scene, key, 84, 56, (ctx, w) => {
-    const cx = w / 2; // 42
-    const baseY = 40; // Exact head crown contact line!
-    const geom = getShapeCrownGeometry(shape);
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = '#070914';
-    ctx.lineWidth = 2.8;
-
-    // Subtle curved drop-shadow right under the hat's seating band so it grounds physically onto any head!
-    const drawCrownShadow = (halfW: number, drop = 3.5) => {
-      ctx.save();
-      ctx.fillStyle = 'rgba(5, 8, 18, 0.30)';
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY + drop * 0.45, halfW, drop, 0, 0, Math.PI);
-      ctx.fill();
-      ctx.restore();
-    };
-
-    // Shape-conformed crown clip — hat only renders above the wearer's exact crown contour!
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(cx - 44, baseY + 44);
-    ctx.lineTo(cx - 44, baseY - 44);
-    traceShapeContourSpan(ctx, cx, baseY, 44, geom, 1, 8, true);
-    ctx.lineTo(cx + 44, baseY + 44);
-    ctx.closePath();
-    ctx.clip();
-
-    if (hat === 'crown') {
-      drawCrownShadow(22, 3.8);
-      // Crimson royal velvet inner cap dome
-      const vg = ctx.createRadialGradient(cx - 4, baseY - 14, 2, cx, baseY - 8, 20);
-      vg.addColorStop(0, '#ef4444');
-      vg.addColorStop(0.65, '#b91c1c');
-      vg.addColorStop(1, '#7f1d1d');
-      ctx.fillStyle = vg;
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY - 5, 18.5, 13, 0, Math.PI, Math.PI * 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Forged 24K royal gold 5-spire crown body
-      const cg = ctx.createLinearGradient(cx - 22, baseY - 28, cx + 22, baseY + 2);
-      cg.addColorStop(0, '#fef9c3');
-      cg.addColorStop(0.32, '#facc15');
-      cg.addColorStop(0.7, '#d97706');
-      cg.addColorStop(1, '#92400e');
-      ctx.fillStyle = cg;
-      ctx.beginPath();
-      ctx.moveTo(cx - 21, baseY);
-      ctx.lineTo(cx - 24, baseY - 20);
-      ctx.lineTo(cx - 14, baseY - 11);
-      ctx.lineTo(cx - 8, baseY - 24);
-      ctx.lineTo(cx, baseY - 12);
-      ctx.lineTo(cx, baseY - 29);
-      ctx.lineTo(cx, baseY - 12);
-      ctx.lineTo(cx + 8, baseY - 24);
-      ctx.lineTo(cx + 14, baseY - 11);
-      ctx.lineTo(cx + 24, baseY - 20);
-      ctx.lineTo(cx + 21, baseY);
-      ctx.quadraticCurveTo(cx, baseY + 3.5, cx - 21, baseY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Center tall sovereign spire
-      ctx.beginPath();
-      ctx.moveTo(cx - 5.5, baseY - 12);
-      ctx.lineTo(cx, baseY - 29);
-      ctx.lineTo(cx + 5.5, baseY - 12);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Fitted ermine-trimmed curved crown headband hugging the brow (y = 37..43.5)
-      const ermine = ctx.createLinearGradient(0, baseY - 3, 0, baseY + 4);
-      ermine.addColorStop(0, '#ffffff');
-      ermine.addColorStop(1, '#cbd5e1');
-      ctx.fillStyle = ermine;
-      ctx.beginPath();
-      ctx.moveTo(cx - 22.5, baseY - 2.5);
-      ctx.quadraticCurveTo(cx, baseY - 5, cx + 22.5, baseY - 2.5);
-      ctx.lineTo(cx + 22, baseY + 3.2);
-      ctx.quadraticCurveTo(cx, baseY + 0.8, cx - 22, baseY + 3.2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Spire pearls + faceted ruby/emerald/sapphire gems
-      for (const [px, py] of [
-        [cx - 24, baseY - 21.5],
-        [cx - 8, baseY - 25.5],
-        [cx, baseY - 30.5],
-        [cx + 8, baseY - 25.5],
-        [cx + 24, baseY - 21.5],
-      ]) {
-        ctx.fillStyle = '#fffbeb';
-        ctx.beginPath();
-        ctx.arc(px, py, 2.3, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-      for (const [gx, gy, col, r] of [
-        [cx, baseY - 9.5, '#ef4444', 3.1],
-        [cx - 12, baseY - 7.5, '#10b981', 2.3],
-        [cx + 12, baseY - 7.5, '#3b82f6', 2.3],
-      ] as const) {
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(gx, gy, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-      }
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 9.5, 3.0, '#fef08a', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 24, geom, '#d97706', INK);
-    } else if (hat === 'headband') {
-      // Flowing twin-tailed crimson hachimaki headband wrapping snugly around the forehead (y = 35..45)!
-      const clothG = ctx.createLinearGradient(0, baseY - 7, 0, baseY + 6);
-      clothG.addColorStop(0, '#fb7185');
-      clothG.addColorStop(0.45, '#e11d48');
-      clothG.addColorStop(1, '#881337');
-      ctx.fillStyle = clothG;
-
-      // Twin wind-whipped knot tails on the left
-      ctx.beginPath();
-      ctx.moveTo(cx - 21, baseY - 2);
-      ctx.quadraticCurveTo(cx - 33, baseY - 12, cx - 40, baseY - 7);
-      ctx.lineTo(cx - 37, baseY - 1);
-      ctx.quadraticCurveTo(cx - 30, baseY - 3, cx - 22, baseY + 3);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(cx - 22, baseY + 1);
-      ctx.quadraticCurveTo(cx - 32, baseY + 2, cx - 39, baseY + 9);
-      ctx.lineTo(cx - 34, baseY + 12);
-      ctx.quadraticCurveTo(cx - 27, baseY + 7, cx - 20, baseY + 5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Contoured wrap-around cloth band (grips down at temples y = baseY + 5!)
-      ctx.fillStyle = clothG;
-      ctx.beginPath();
-      ctx.moveTo(cx - 26, baseY + 5);
-      ctx.quadraticCurveTo(cx - 26, baseY - 5, cx, baseY - 6.5);
-      ctx.quadraticCurveTo(cx + 26, baseY - 5, cx + 26, baseY + 5);
-      ctx.lineTo(cx + 24, baseY + 8.5);
-      ctx.quadraticCurveTo(cx, baseY + 2.5, cx - 24, baseY + 8.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Brushed stainless forehead guard plate + 4 corner rivets + engraved combat emblem
-      const plateG = ctx.createLinearGradient(cx - 12, baseY - 5, cx + 12, baseY + 4);
-      plateG.addColorStop(0, '#f8fafc');
-      plateG.addColorStop(0.5, '#cbd5e1');
-      plateG.addColorStop(1, '#64748b');
-      ctx.fillStyle = plateG;
-      ctx.lineWidth = 2.1;
-      ctx.beginPath();
-      ctx.roundRect(cx - 12.5, baseY - 4.8, 25, 8.2, 2.5);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#0f172a';
-      for (const [rx, ry] of [
-        [-9.8, -2.4],
-        [9.8, -2.4],
-        [-9.8, 1.0],
-        [9.8, 1.0],
-      ]) {
-        ctx.beginPath();
-        ctx.arc(cx + rx, baseY + ry, 1.0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.strokeStyle = '#1e293b';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(cx - 5, baseY - 0.7);
-      ctx.lineTo(cx + 5, baseY - 0.7);
-      ctx.stroke();
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 0.7, 2.6, '#cbd5e1', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 26, geom, '#e11d48', INK);
-    } else if (hat === 'straw_hat') {
-      drawCrownShadow(26, 4.2);
-      // Dark underside shade of curved wide bamboo-straw brim
-      ctx.fillStyle = '#78350f';
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY + 0.5, 35, 6.8, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Woven golden straw dome
-      const sg = ctx.createLinearGradient(0, baseY - 24, 0, baseY);
-      sg.addColorStop(0, '#fef08a');
-      sg.addColorStop(0.55, '#eab308');
-      sg.addColorStop(1, '#a16207');
-      ctx.fillStyle = sg;
-      ctx.beginPath();
-      ctx.arc(cx, baseY - 2, 19.5, Math.PI, Math.PI * 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Subtle woven straw cross-ribbing
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, baseY - 2, 18.5, Math.PI, Math.PI * 2);
-      ctx.clip();
-      ctx.strokeStyle = 'rgba(120, 53, 15, 0.35)';
-      ctx.lineWidth = 1.2;
-      for (let ox = -16; ox <= 16; ox += 5.5) {
-        ctx.beginPath();
-        ctx.moveTo(cx + ox, baseY - 22);
-        ctx.quadraticCurveTo(cx + ox * 1.15, baseY - 10, cx + ox * 1.25, baseY);
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // Crimson silk ribbon band
-      const rg = ctx.createLinearGradient(0, baseY - 9, 0, baseY - 2);
-      rg.addColorStop(0, '#f43f5e');
-      rg.addColorStop(1, '#9f1239');
-      ctx.fillStyle = rg;
-      ctx.beginPath();
-      ctx.roundRect(cx - 19, baseY - 8.5, 38, 6.2, 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Top woven golden brim curving gracefully down at tips
-      ctx.fillStyle = sg;
-      ctx.beginPath();
-      ctx.moveTo(cx - 35.5, baseY + 1.5);
-      ctx.quadraticCurveTo(cx, baseY - 5.5, cx + 35.5, baseY + 1.5);
-      ctx.quadraticCurveTo(cx, baseY + 4.8, cx - 35.5, baseY + 1.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 2, 3.0, '#eab308', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 35, geom, '#a16207', INK);
-    } else if (hat === 'halo') {
-      // Subtle forged-gold brow circlet gripping the crown + radiant levitating celestial ring above!
-      const bg = ctx.createLinearGradient(cx - 16, 0, cx + 16, 0);
-      bg.addColorStop(0, '#b45309');
-      bg.addColorStop(0.5, '#fef08a');
-      bg.addColorStop(1, '#b45309');
-      ctx.fillStyle = bg;
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(cx - 16, baseY + 2);
-      ctx.quadraticCurveTo(cx, baseY - 2.5, cx + 16, baseY + 2);
-      ctx.lineTo(cx + 15, baseY + 5);
-      ctx.quadraticCurveTo(cx, baseY + 0.8, cx - 15, baseY + 5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath();
-      ctx.moveTo(cx, baseY - 2.5);
-      ctx.lineTo(cx + 3, baseY + 1);
-      ctx.lineTo(cx, baseY + 4.5);
-      ctx.lineTo(cx - 3, baseY + 1);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Outer golden aura + solid beveled ring floating at baseY - 16
-      ctx.strokeStyle = 'rgba(250, 204, 21, 0.34)';
-      ctx.lineWidth = 9.5;
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#070914';
-      ctx.lineWidth = 6.8;
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#facc15';
-      ctx.lineWidth = 3.8;
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY - 16, 23, 7.2, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY - 16.8, 22.5, 6.6, 0, Math.PI * 1.12, Math.PI * 1.88);
-      ctx.stroke();
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 16, 2.8, '#fef08a', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 23, geom, '#b45309', INK);
-    } else if (hat === 'viking') {
-      drawCrownShadow(23, 3.8);
-      // Curved ivory-to-charcoal bull horns with horn rings
-      [-1, 1].forEach((dir) => {
-        const hornG = ctx.createLinearGradient(cx + dir * 14, baseY - 8, cx + dir * 34, baseY - 28);
-        hornG.addColorStop(0, '#e2e8f0');
-        hornG.addColorStop(0.65, '#fef9c3');
-        hornG.addColorStop(1, '#475569');
-        ctx.fillStyle = hornG;
-        ctx.beginPath();
-        ctx.moveTo(cx + dir * 16, baseY - 3);
-        ctx.quadraticCurveTo(cx + dir * 35, baseY - 5, cx + dir * 33, baseY - 27);
-        ctx.quadraticCurveTo(cx + dir * 25, baseY - 13, cx + dir * 14, baseY - 12);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      });
-
-      // Forged steel spangenhelm dome + central crest ridge
-      const hg = ctx.createLinearGradient(0, baseY - 22, 0, baseY + 2);
-      hg.addColorStop(0, '#cbd5e1');
-      hg.addColorStop(0.5, '#64748b');
-      hg.addColorStop(1, '#1e293b');
-      ctx.fillStyle = hg;
-      ctx.beginPath();
-      ctx.arc(cx, baseY, 20.5, Math.PI, Math.PI * 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Brass central spangen band + curved riveted brow rim + short nasal guard!
-      const brassG = ctx.createLinearGradient(cx - 22, 0, cx + 22, 0);
-      brassG.addColorStop(0, '#92400e');
-      brassG.addColorStop(0.5, '#facc15');
-      brassG.addColorStop(1, '#92400e');
-      ctx.fillStyle = brassG;
-      ctx.fillRect(cx - 2.6, baseY - 20.5, 5.2, 19);
-      ctx.strokeRect(cx - 2.6, baseY - 20.5, 5.2, 19);
-
-      ctx.beginPath();
-      ctx.moveTo(cx - 22.5, baseY + 2.5);
-      ctx.quadraticCurveTo(cx, baseY - 2.2, cx + 22.5, baseY + 2.5);
-      ctx.lineTo(cx + 21.5, baseY - 2.8);
-      ctx.quadraticCurveTo(cx, baseY - 6.8, cx - 21.5, baseY - 2.8);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Short nasal bridge bar
-      ctx.fillRect(cx - 2.4, baseY - 1, 4.8, 6.2);
-      ctx.strokeRect(cx - 2.4, baseY - 1, 4.8, 6.2);
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 6, 2.8, '#facc15', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 23, geom, '#64748b', INK);
-    } else if (hat === 'samurai_kabuto') {
-      drawCrownShadow(24, 4.0);
-      // Flared crimson-laced shikoro neck/temple guards wrapping down around sides (y = 32..48)!
-      [-1, 1].forEach((dir) => {
-        const sg = ctx.createLinearGradient(0, baseY - 8, 0, baseY + 8);
-        sg.addColorStop(0, '#dc2626');
-        sg.addColorStop(1, '#7f1d1d');
-        ctx.fillStyle = sg;
-        ctx.beginPath();
-        ctx.moveTo(cx + dir * 16, baseY - 9);
-        ctx.lineTo(cx + dir * 32, baseY + 4);
-        ctx.lineTo(cx + dir * 28, baseY + 8.5);
-        ctx.lineTo(cx + dir * 17, baseY + 3);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      });
-
-      // Lacquered obsidian iron suji-kabuto bowl + fukigaeshi brow peak
-      const kg = ctx.createLinearGradient(0, baseY - 22, 0, baseY + 2);
-      kg.addColorStop(0, '#475569');
-      kg.addColorStop(0.45, '#1e293b');
-      kg.addColorStop(1, '#090d16');
-      ctx.fillStyle = kg;
-      ctx.beginPath();
-      ctx.arc(cx, baseY, 20.5, Math.PI, Math.PI * 2);
-      ctx.quadraticCurveTo(cx, baseY + 3.5, cx - 20.5, baseY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Gilded brass kuwagata crescent horns Maedate crest + crimson sun jewel
-      const goldG = ctx.createLinearGradient(0, baseY - 34, 0, baseY - 8);
-      goldG.addColorStop(0, '#fef08a');
-      goldG.addColorStop(0.55, '#eab308');
-      goldG.addColorStop(1, '#a16207');
-      ctx.fillStyle = goldG;
-      ctx.beginPath();
-      ctx.moveTo(cx, baseY - 9);
-      ctx.quadraticCurveTo(cx - 20, baseY - 12, cx - 25, baseY - 32);
-      ctx.quadraticCurveTo(cx - 12, baseY - 18, cx, baseY - 16);
-      ctx.quadraticCurveTo(cx + 12, baseY - 18, cx + 25, baseY - 32);
-      ctx.quadraticCurveTo(cx + 20, baseY - 12, cx, baseY - 9);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#ef4444';
-      ctx.beginPath();
-      ctx.arc(cx, baseY - 12, 3.4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 12, 3.0, '#fef08a', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 24, geom, '#1e293b', INK);
-    } else if (hat === 'wizard_hat') {
-      drawCrownShadow(26, 4.2);
-      // Dark underside of curved sorcerer brim
-      ctx.fillStyle = '#1e1b4b';
-      ctx.beginPath();
-      ctx.ellipse(cx, baseY + 0.5, 32, 6.2, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Curved astral indigo velvet cone + creased wizard tip
-      const wg = ctx.createLinearGradient(cx - 18, baseY - 34, cx + 18, baseY);
-      wg.addColorStop(0, '#818cf8');
-      wg.addColorStop(0.5, '#4f46e5');
-      wg.addColorStop(1, '#1e1b4b');
-      ctx.fillStyle = wg;
-      ctx.beginPath();
-      ctx.moveTo(cx - 20, baseY - 1);
-      ctx.quadraticCurveTo(cx - 9, baseY - 24, cx + 17, baseY - 34);
-      ctx.quadraticCurveTo(cx + 7, baseY - 19, cx + 20, baseY - 1);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Embroidered golden star + leather & brass buckle sash
-      ctx.fillStyle = '#78350f';
-      ctx.fillRect(cx - 18.5, baseY - 7.5, 37, 5.5);
-      ctx.strokeRect(cx - 18.5, baseY - 7.5, 37, 5.5);
-      ctx.fillStyle = '#facc15';
-      ctx.fillRect(cx - 4.5, baseY - 8.5, 9, 7.5);
-      ctx.strokeRect(cx - 4.5, baseY - 8.5, 9, 7.5);
-      ctx.fillStyle = '#1e1b4b';
-      ctx.fillRect(cx - 2, baseY - 6.2, 4, 3);
-
-      // Swept top velvet brim hugging the brow
-      ctx.fillStyle = wg;
-      ctx.beginPath();
-      ctx.moveTo(cx - 33, baseY + 1.5);
-      ctx.quadraticCurveTo(cx, baseY - 5.2, cx + 33, baseY + 1.5);
-      ctx.quadraticCurveTo(cx, baseY + 4.5, cx - 33, baseY + 1.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      drawShapeCrestEmblem(ctx, shape, cx, baseY - 6.5, 3.0, '#facc15', INK);
-    ctx.restore();
-      drawShapeMatchedSeatCollar(ctx, cx, baseY, 32, geom, '#4f46e5', INK);
-    } else if (hat === 'cyber_headphones') {
-      // Contoured carbon-fiber padded headband (arches over crown y=40 and clamps temples down to y=50!)
-      ctx.strokeStyle = '#070914';
-      ctx.lineWidth = 8.4;
-      ctx.beginPath();
-      ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.04, Math.PI * 1.96);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#1e293b';
-      ctx.lineWidth = 4.8;
-      ctx.beginPath();
-      ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.04, Math.PI * 1.96);
-      ctx.stroke();
-
-      // Glowing neon cyan headband accent strip
-      ctx.strokeStyle = '#00f5d4';
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      ctx.arc(cx, baseY + 4, 25.5, Math.PI * 1.18, Math.PI * 1.82);
-      ctx.stroke();
-
-      // Articulated side yokes + angled cushioned DJ earcups hugging left/right sides of the head!
-      ctx.strokeStyle = '#070914';
-      ctx.lineWidth = 2.4;
-      for (const side of [-1, 1]) {
-        ctx.save();
-        ctx.translate(cx + side * 26.5, baseY + 5);
-        ctx.rotate(side * -0.10);
-        // Soft inner memory-foam cushion
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.roundRect(-side * 2 - 4, -8.5, 8, 17, 3.5);
-        ctx.fill();
-        ctx.stroke();
-        // Anodized outer shell
-        ctx.fillStyle = '#334155';
-        ctx.beginPath();
-        ctx.roundRect(-5, -9.5, 10, 19, 4.5);
-        ctx.fill();
-        ctx.stroke();
-        // Neon magenta LED equalizer bar
-        ctx.fillStyle = '#ff2a85';
-        ctx.beginPath();
-        ctx.roundRect(-2, -5.5, 4, 11, 1.8);
-        ctx.fill();
-        ctx.restore();
-      }
-    } else if (hat === 'astronaut_helm') {
-      drawCrownShadow(23, 3.8);
-      // Twin telemetry antennae with cyan beacon tips
-      ctx.lineWidth = 2.4;
-      for (const side of [-1, 1]) {
-        ctx.strokeStyle = '#070914';
-        ctx.beginPath();
-        ctx.moveTo(cx + side * 19, baseY - 12);
-        ctx.lineTo(cx + side * 24, baseY - 26);
-        ctx.stroke();
-        ctx.fillStyle = '#38bdf8';
-        ctx.beginPath();
-        ctx.arc(cx + side * 24, baseY - 26, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-
-      // Glossy NASA composite EVA helmet dome + anodized aluminum brow collar
-      const shellG = ctx.createLinearGradient(0, baseY - 24, 0, baseY + 4);
-      shellG.addColorStop(0, '#ffffff');
-      shellG.addColorStop(0.65, '#e2e8f0');
-      shellG.addColorStop(1, '#94a3b8');
-      ctx.fillStyle = shellG;
-      ctx.beginPath();
-      ctx.arc(cx, baseY, 21.5, Math.PI, Math.PI * 2);
-      ctx.lineTo(cx + 21.5, baseY + 3.5);
-      ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 21.5, baseY + 3.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Gold-iridescent curved solar visor shield
-      const vg = ctx.createLinearGradient(cx - 15, baseY - 17, cx + 15, baseY - 2);
-      vg.addColorStop(0, '#fef9c3');
-      vg.addColorStop(0.45, '#f59e0b');
-      vg.addColorStop(1, '#9a3412');
-      ctx.fillStyle = vg;
-      ctx.beginPath();
-      ctx.roundRect(cx - 15.5, baseY - 15.5, 31, 12, 6);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(255,255,255,0.65)';
-      ctx.beginPath();
-      ctx.ellipse(cx - 6, baseY - 11.5, 5.5, 1.8, -0.2, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (hat === 'chef_toque') {
-      drawCrownShadow(19, 3.4);
-      // Fluffy 5-lobe French Master Chef pleated toque blanche
-      const puffG = ctx.createLinearGradient(0, baseY - 33, 0, baseY);
-      puffG.addColorStop(0, '#ffffff');
-      puffG.addColorStop(0.7, '#f1f5f9');
-      puffG.addColorStop(1, '#cbd5e1');
-      ctx.fillStyle = puffG;
-      for (const [ox, oy, r] of [
-        [-13, baseY - 17, 8.5],
-        [13, baseY - 17, 8.5],
-        [-7, baseY - 22, 9.5],
-        [7, baseY - 22, 9.5],
-        [0, baseY - 24, 10.5],
-      ]) {
-        ctx.beginPath();
-        ctx.arc(cx + ox, oy, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-      ctx.fillStyle = puffG;
-      ctx.beginPath();
-      ctx.moveTo(cx - 17.5, baseY - 16);
-      ctx.lineTo(cx + 17.5, baseY - 16);
-      ctx.lineTo(cx + 18.5, baseY + 1.5);
-      ctx.quadraticCurveTo(cx, baseY - 1.5, cx - 18.5, baseY + 1.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      // Pleat crease lines
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
-      ctx.lineWidth = 1.4;
-      for (const px of [-9, -3, 3, 9]) {
-        ctx.beginPath();
-        ctx.moveTo(cx + px, baseY - 18);
-        ctx.lineTo(cx + px * 0.9, baseY - 5);
-        ctx.stroke();
-      }
-
-      // Fitted gourmet crimson-piped sweatband hugging the brow
-      ctx.strokeStyle = '#070914';
-      ctx.lineWidth = 2.5;
-      ctx.fillStyle = '#e11d48';
-      ctx.beginPath();
-      ctx.moveTo(cx - 19, baseY - 3.5);
-      ctx.quadraticCurveTo(cx, baseY - 6, cx + 19, baseY - 3.5);
-      ctx.lineTo(cx + 19, baseY + 2.2);
-      ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 19, baseY + 2.2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else if (hat === 'jester_cap') {
-      drawCrownShadow(21, 3.6);
-      // Tailored twin-horned crimson & royal-violet court jester hood + brass bells!
-      const drawLobe = (dir: -1 | 1, topCol: string, botCol: string) => {
-        const lg = ctx.createLinearGradient(cx, baseY - 28, cx + dir * 30, baseY);
-        lg.addColorStop(0, topCol);
-        lg.addColorStop(1, botCol);
-        ctx.fillStyle = lg;
-        ctx.beginPath();
-        ctx.moveTo(cx, baseY);
-        ctx.quadraticCurveTo(cx + dir * 9, baseY - 26, cx + dir * 31, baseY - 17);
-        ctx.quadraticCurveTo(cx + dir * 21, baseY - 9, cx + dir * 19.5, baseY + 1);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = '#facc15';
-        ctx.beginPath();
-        ctx.arc(cx + dir * 32, baseY - 16, 3.8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      };
-      drawLobe(-1, '#fb7185', '#be123c');
-      drawLobe(1, '#a855f7', '#581c87');
-
-      // Curved golden scalloped brow band hugging the head
-      const bg = ctx.createLinearGradient(0, baseY - 5, 0, baseY + 3);
-      bg.addColorStop(0, '#fef08a');
-      bg.addColorStop(1, '#d97706');
-      ctx.fillStyle = bg;
-      ctx.beginPath();
-      ctx.moveTo(cx - 20.5, baseY + 2.5);
-      ctx.quadraticCurveTo(cx, baseY - 2.0, cx + 20.5, baseY + 2.5);
-      ctx.lineTo(cx + 20, baseY - 3.5);
-      ctx.quadraticCurveTo(cx, baseY - 7.0, cx - 20, baseY - 3.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    ctx.restore();
-    } else {
-      drawHyperStylizedHat(ctx, hat, cx, baseY, drawCrownShadow, shape);
-    }
+    drawBakedHatArt(ctx, hat, shape, w);
   });
 
   return key;

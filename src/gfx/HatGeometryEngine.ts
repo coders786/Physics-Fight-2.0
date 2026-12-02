@@ -603,6 +603,102 @@ export function computeGeometricHatAnchor(
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/*  The hat canvas contract, and where the anchor is applied                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Logical size of every baked hat canvas (168x112 physical px at QHD).
+ *
+ * Declared here rather than in the texture baker because three separate consumers have
+ * to agree on it: `getHatTexture` draws into it, `ExpressiveRig`/`LockerScene`/`UIScene`
+ * place sprites out of it, and `HatCardFraming` measures ink inside it. Two of those
+ * had their own private copy of these numbers, which is how the placement bug below
+ * stayed invisible.
+ */
+export const HAT_CANVAS_W = 84;
+export const HAT_CANVAS_H = 56;
+
+/**
+ * The crown contact line, in hat-canvas units.
+ *
+ * Art above y=40 rises above the wearer's crown; art in y=40..50 grips the temples and
+ * brow. This is also the sprite's vertical origin, which is what makes an anchor's `y`
+ * mean "where the hat seats" rather than "where its texture centre goes".
+ */
+export const HAT_CANVAS_CROWN_Y = 40;
+
+/** Horizontal centre of the hat canvas. Hat art is drawn symmetrically about it. */
+export const HAT_CANVAS_CENTER_X = HAT_CANVAS_W / 2;
+
+/** Vertical sprite origin as a 0..1 ratio, i.e. the crown line over the canvas height. */
+export const HAT_ORIGIN_Y = HAT_CANVAS_CROWN_Y / HAT_CANVAS_H;
+
+/**
+ * The hat-canvas point a solved anchor refers to.
+ *
+ * An anchor is the placement of THIS point: `sprite.setPosition(anchor.x, anchor.y)`
+ * with `setOrigin(0.5, HAT_ORIGIN_Y)` puts canvas (42, 40) at (anchor.x, anchor.y) in
+ * the wearer's local space. Everything else in the canvas follows by scale and tilt
+ * about that same pivot.
+ */
+export const HAT_CANVAS_ANCHOR_POINT = Object.freeze({
+  x: HAT_CANVAS_CENTER_X,
+  y: HAT_CANVAS_CROWN_Y,
+});
+
+/**
+ * Map a point baked into a hat canvas to the wearer's local space.
+ *
+ * This is the transform the renderer applies, written down once so it can be asserted
+ * rather than reasoned about per call site. Rotation is about the anchor point, which
+ * is also the sprite origin — so a shape's `crownTilt` swings the hat around the exact
+ * point it seats on instead of around its texture centre.
+ *
+ * **Why this exists.** `drawHyperStylizedHat` used to bake `anchor.x` into the canvas
+ * (`tx = cx + anchor.x`) while `ExpressiveRig` also applied `anchor.x` when placing the
+ * sprite, so 18 of the 30 hats were offset twice on the four silhouettes whose
+ * `crownCenterX` is non-zero. The other 12 hats, baked by `getHatTexture`'s own branch,
+ * were centred — so the two halves of the registry disagreed. The doubled offset also
+ * dragged the shape-conformed crown clip and the rotation pivot off the head's real
+ * contour, which is why an anvil's hat looked both leaning and slightly sunk into the
+ * skull.
+ *
+ * The four affected silhouettes are the ones whose crown is not centred on the body:
+ * `anvil` +7.5 (its forge table spans -14..+30), `lightning` +8.0 (the top Z-bolt bar
+ * spans -8..+24), `shuriken_body` +2.2 (the top blade leans right) and `crescent` -7.2
+ * (the solid left boomerang crest). The other 17 have crownCenterX 0, where doubling
+ * zero is harmless — which is why this went unnoticed.
+ *
+ * Hats are now baked in the canonical centred frame and the anchor is applied exactly
+ * once, here.
+ */
+export function hatCanvasToLocal(
+  anchor: SolvedHatAnchor,
+  canvasX: number,
+  canvasY: number
+): { x: number; y: number } {
+  const dx = (canvasX - HAT_CANVAS_ANCHOR_POINT.x) * anchor.scaleX;
+  const dy = (canvasY - HAT_CANVAS_ANCHOR_POINT.y) * anchor.scaleY;
+  const cos = Math.cos(anchor.tilt);
+  const sin = Math.sin(anchor.tilt);
+  return {
+    x: anchor.x + dx * cos - dy * sin,
+    y: anchor.y + dx * sin + dy * cos,
+  };
+}
+
+/**
+ * Where a hat's art centre lands in the wearer's local space.
+ *
+ * The check that catches a double-applied offset: for a canonical centred bake this must
+ * equal `anchor.x` on the crown line. If a baker pre-shifts its art by `anchor.x`, this
+ * returns `anchor.x * (1 + scaleX)` instead, which is what the 18 offset hats produced.
+ */
+export function hatArtCentreX(anchor: SolvedHatAnchor, bakedCentreX: number): number {
+  return hatCanvasToLocal(anchor, bakedCentreX, HAT_CANVAS_CROWN_Y).x;
+}
+
 /**
  * Returns the vertical offset dy(u) along the normalized horizontal span u in [-1, +1]
  * that matches the wearer's exact geometric top boundary!

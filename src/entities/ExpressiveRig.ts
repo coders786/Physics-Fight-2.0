@@ -22,6 +22,12 @@ import {
   ShapeId,
   WeaponId,
 } from '../types';
+import {
+  RIG_BODY_ORDER,
+  RIG_ROOT_ORDER,
+  flattenRigOrder,
+  type RigElementKey,
+} from '../gfx/CosmeticLayerStack';
 
 export interface ShapeHeadFit {
   crownX: number;
@@ -475,16 +481,12 @@ export class ExpressiveRig {
       .setVisible(false)
       .setScale((isBoss ? 1.55 : 0.95) * HD_SCALE);
 
-    this.bodyVisual.add([
-      this.bodySprite,
-      this.headPlateSprite,
-      this.faceSprite,
-      this.hatUnderGlow,
-      this.hatSprite,
-      this.hatAnimOverlay,
-      ...this.hatMotes,
-      this.iceCubeSprite,
-    ]);
+    // Draw order is data, not a literal list: see `CosmeticLayerStack`. Phaser
+    // containers draw children in insertion order and ignore `depth`, so this array IS
+    // the render order — hand-listing it here is how the eyes ended up under a hat.
+    this.bodyVisual.add(
+      flattenRigOrder(RIG_BODY_ORDER, (key) => this.resolveRigElement(key))
+    );
 
     const handKey = getHandTexture(scene, loadout.handStyle);
     this.leftHand = scene.add
@@ -543,27 +545,75 @@ export class ExpressiveRig {
       );
     }
 
-    this.root.add([
-      this.auraGroundSigil,
-      this.overdriveRing,
-      this.auraBackShroud,
-      this.auraInnerFlare,
-      ...this.auraBackMotes,
-      this.magnetRing,
-      this.aimSight,
-      this.leftHand,
-      this.bodyVisual,
-      ...this.auraFrontMotes,
-      this.dizzyHalo,
-      this.weaponGlowSprite,
-      this.heldWeapon,
-      this.rightHand,
-      this.shieldSprite,
-      this.shieldCrackSprite,
-    ]);
+    this.root.add(flattenRigOrder(RIG_ROOT_ORDER, (key) => this.resolveRigElement(key)));
 
     this.syncAuraSprites();
     this.syncHatFxSprites();
+  }
+
+  /**
+   * Map a `CosmeticLayerStack` element key to the live sprite or sprite pool.
+   *
+   * A switch rather than a keyed record because the fields are `private` and several
+   * are created after the first container is assembled; the compiler checks every key
+   * in `RigElementKey` is handled, so adding a sprite without placing it in a layer
+   * is a type error rather than a silent omission.
+   */
+  private resolveRigElement(
+    key: RigElementKey
+  ): Phaser.GameObjects.GameObject | Phaser.GameObjects.GameObject[] | undefined {
+    switch (key) {
+      case 'bodySprite':
+        return this.bodySprite;
+      case 'headPlateSprite':
+        return this.headPlateSprite;
+      case 'faceSprite':
+        return this.faceSprite;
+      case 'hatUnderGlow':
+        return this.hatUnderGlow;
+      case 'hatSprite':
+        return this.hatSprite;
+      case 'hatAnimOverlay':
+        return this.hatAnimOverlay;
+      case 'hatMotes':
+        return this.hatMotes;
+      case 'iceCubeSprite':
+        return this.iceCubeSprite;
+      case 'auraGroundSigil':
+        return this.auraGroundSigil;
+      case 'overdriveRing':
+        return this.overdriveRing;
+      case 'auraBackShroud':
+        return this.auraBackShroud;
+      case 'auraInnerFlare':
+        return this.auraInnerFlare;
+      case 'auraBackMotes':
+        return this.auraBackMotes;
+      case 'magnetRing':
+        return this.magnetRing;
+      case 'aimSight':
+        return this.aimSight;
+      case 'leftHand':
+        return this.leftHand;
+      case 'bodyVisual':
+        return this.bodyVisual;
+      case 'auraFrontMotes':
+        return this.auraFrontMotes;
+      case 'dizzyHalo':
+        return this.dizzyHalo;
+      case 'weaponGlowSprite':
+        return this.weaponGlowSprite;
+      case 'heldWeapon':
+        return this.heldWeapon;
+      case 'rightHand':
+        return this.rightHand;
+      case 'shieldSprite':
+        return this.shieldSprite;
+      case 'shieldCrackSprite':
+        return this.shieldCrackSprite;
+      default:
+        return undefined;
+    }
   }
 
   private syncHatFxSprites(): void {

@@ -9,12 +9,14 @@
 
 import Phaser from 'phaser';
 import {
-  computeGeometricHatAnchor,
   drawShapeCrestEmblem,
   drawShapeMatchedSeatCollar,
   getShapeCrownGeometry,
   traceShapeContourSpan,
 } from './HatGeometryEngine';
+// Only `withAlpha` is needed here: the bevels themselves are applied once for the
+// whole registry by `applyHatShading` in `getHatTexture`, not per hat.
+import { withAlpha } from './HatShading';
 import {
   EyeStyleId,
   HandStyleId,
@@ -803,6 +805,55 @@ export function drawHyperStylizedHand(
   }
 }
 
+
+/**
+ * A phoenix feather: a tapered barb pair swept back from a central rachis.
+ *
+ * Shared by the Pyroclast Phoenix Crown and the Asgard Wing Diadem, which both want
+ * layered pinions rather than the smooth teardrop a plain ellipse gives. `sweep` is the
+ * rotation of the feather's long axis in radians, `len` its length, `wide` its half
+ * width at the widest point.
+ */
+export function drawFeatherPinion(
+  ctx: CanvasRenderingContext2D,
+  ox: number,
+  oy: number,
+  len: number,
+  wide: number,
+  sweep: number,
+  fill: string | CanvasGradient,
+  stroke: string,
+  lineWidth = 1.6
+): void {
+  if (!(len > 0) || !(wide > 0)) return;
+  ctx.save();
+  ctx.translate(ox, oy);
+  ctx.rotate(sweep);
+  ctx.beginPath();
+  // Base -> tip along +y in the feather's own frame, barbs bowing out either side.
+  ctx.moveTo(0, 0);
+  ctx.quadraticCurveTo(-wide, -len * 0.42, -wide * 0.34, -len * 0.86);
+  ctx.quadraticCurveTo(-wide * 0.1, -len * 1.02, 0, -len);
+  ctx.quadraticCurveTo(wide * 0.1, -len * 1.02, wide * 0.34, -len * 0.86);
+  ctx.quadraticCurveTo(wide, -len * 0.42, 0, 0);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  // Central rachis, so the feather reads as a feather and not as a leaf.
+  ctx.beginPath();
+  ctx.moveTo(0, -len * 0.06);
+  ctx.lineTo(0, -len * 0.94);
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = Math.max(0.8, lineWidth * 0.6);
+  ctx.stroke();
+  ctx.restore();
+}
+
 // ============================================================================
 // 4. HYPER-STYLIZED HEADGEAR / HELMETS (84x56 Logical / 168x112 QHD, baseY = 40)
 // ============================================================================
@@ -815,8 +866,20 @@ export function drawHyperStylizedHat(
   shape: ShapeId | 'boss_octa' = 'square'
 ): boolean {
   const geom = getShapeCrownGeometry(shape);
-  const anchor = computeGeometricHatAnchor(shape, hat);
-  const tx = cx + anchor.x;
+  // Baked in the canonical CENTRED frame: `tx` is the canvas centre, full stop.
+  //
+  // This used to be `cx + computeGeometricHatAnchor(shape, hat).x`, but the consumer
+  // applies that same anchor x when it places the sprite (see `hatCanvasToLocal`), so
+  // the offset was applied twice — visibly, on the four silhouettes whose crownCentreX
+  // is non-zero (anvil, pentagon, shuriken_body, crescent), for all 18 hats routed
+  // through this switch. The 12 hats baked by `getHatTexture`'s own branch were already
+  // centred, so the two halves of the registry disagreed.
+  //
+  // Centring also fixes two things that were less obvious: the shape-conformed crown
+  // clip below is traced about `tx`, and the sprite rotates about its origin, which is
+  // canvas (42, 40). With the art pre-shifted, neither the clip nor the tilt pivot
+  // lined up with the head's real contour.
+  const tx = cx;
 
   // Shape-conformed crown clip: hat only renders above the wearer's exact crown contour!
   // This makes every hat perfectly settle onto any silhouette with zero penetration.
@@ -831,75 +894,140 @@ export function drawHyperStylizedHat(
   ctx.clip();
   switch (hat) {
     case 'valkyrie_wings': {
+      // ================================================================
+      // ASGARD WING DIADEM (mythic)
+      //
+      // A brushed-gold V circlet with an emerald-and-sapphire crest, flanked by
+      // ivory-and-gold wings swept at a fixed 35 degrees and built from layered,
+      // notched pinions.
+      //
+      // The wings used to be rotated by `geom.sideWallTiltRad * 0.5`, which tied
+      // their sweep to whichever silhouette the wearer happened to have -- so the
+      // same diadem read as a hawk on one fighter and a shrug on another, and the
+      // shop's test-shape cycler made the hat look like a different item each click.
+      // The sweep is now a property of the hat. Per-shape conformity is still
+      // handled where it belongs: the seat collar and the anchor solver.
+      // ================================================================
       drawCrownShadow(24, 3.8);
 
-      // Swept multi-pinion alabaster & silver-cyan Valkyrie wings flanking left & right,
-      // tilted by the shape's side-wall facet angle for per-shape conformity!
-      for (const side of [-1, 1] as const) {
-        ctx.save();
-        ctx.translate(tx, baseY);
-        ctx.rotate(side * geom.sideWallTiltRad * 0.5);
-        const wg = ctx.createLinearGradient(side * 14, 0, side * 39, -28);
-        wg.addColorStop(0, '#cbd5e1');
-        wg.addColorStop(0.55, '#f8fafc');
-        wg.addColorStop(1, '#74f2ff');
-        ctx.fillStyle = wg;
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2.4;
+      const IVORY = '#f8fafc';
+      const IVORY_SHADE = '#cbd5e1';
+      const GOLD = '#facc15';
+      const GOLD_PALE = '#fef9c3';
+      const GOLD_DEEP = '#b45309';
+      /** 35 degrees, the brief's wing sweep. */
+      const WING_SWEEP_RAD = (35 * Math.PI) / 180;
 
-        // 3 layered feather pinions per wing
+      // --- wings ----------------------------------------------------------
+      for (const side of [-1, 1] as const) {
+        // Three layered pinions per wing, fanned back from the 35-degree lead so they
+        // stack instead of overlapping into one blob. Longest and highest first.
         for (let p = 0; p < 3; p++) {
-          const yLift = p * 6.5;
-          const xSpan = 37 - p * 4;
-          ctx.beginPath();
-          ctx.moveTo(side * 15, -3 - p * 2.5);
-          ctx.quadraticCurveTo(
-            side * (24 + p * 2),
-            -22 + yLift,
-            side * xSpan,
-            -29 + yLift
-          );
-          ctx.quadraticCurveTo(
-            side * (xSpan - 4),
-            -12 + yLift * 0.65,
-            side * 16,
-            1 - p * 2
-          );
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
+          const len = 30 - p * 4.5;
+          const wide = 7 - p * 1.1;
+          const sweep = side * (WING_SWEEP_RAD + p * 0.21);
+          const ox = tx + side * (12 + p * 1.5);
+          const oy = baseY - 5 - p * 1.6;
+          const tipX = ox + len * Math.sin(sweep);
+          const tipY = oy - len * Math.cos(sweep);
+          // Ivory at the root warming to gold at the tip, so the wing catches the same
+          // key light the circlet does.
+          const wg = ctx.createLinearGradient(ox, oy, tipX, tipY);
+          wg.addColorStop(0, IVORY_SHADE);
+          wg.addColorStop(0.34, IVORY);
+          wg.addColorStop(0.76, GOLD_PALE);
+          wg.addColorStop(1, GOLD);
+          drawFeatherPinion(ctx, ox, oy, len, wide, sweep, wg, INK, 1.8);
+
+          // Layered notches: two short cuts across the trailing barb, which is what
+          // separates a feather from a smooth teardrop at this size.
+          ctx.save();
+          ctx.strokeStyle = withAlpha(INK, 0.55);
+          ctx.lineWidth = 0.9;
+          for (const t of [0.44, 0.66]) {
+            const nx = ox + (tipX - ox) * t;
+            const ny = oy + (tipY - oy) * t;
+            const perpX = Math.cos(sweep) * side * wide * 0.62;
+            const perpY = Math.sin(sweep) * wide * 0.62;
+            ctx.beginPath();
+            ctx.moveTo(nx - perpX * 0.2, ny - perpY * 0.2);
+            ctx.lineTo(nx + perpX, ny + perpY);
+            ctx.stroke();
+          }
+          ctx.restore();
         }
-        ctx.restore();
       }
 
-      // Forged 24K NMM golden Nordic brow diadem hugging the brow line!
-      const dg = ctx.createLinearGradient(tx - 22, baseY - 12, tx + 22, baseY + 4);
-      dg.addColorStop(0, '#fef9c3');
-      dg.addColorStop(0.4, '#facc15');
-      dg.addColorStop(0.75, '#b45309');
-      dg.addColorStop(1, '#fef08a');
+      // --- brushed-gold V circlet -----------------------------------------
+      const dg = ctx.createLinearGradient(tx - 22, baseY - 13, tx + 22, baseY + 4);
+      dg.addColorStop(0, GOLD_PALE);
+      dg.addColorStop(0.32, GOLD);
+      dg.addColorStop(0.68, GOLD_DEEP);
+      dg.addColorStop(1, GOLD_PALE);
       ctx.fillStyle = dg;
       ctx.strokeStyle = INK;
       ctx.lineWidth = 2.6;
       ctx.beginPath();
-      ctx.moveTo(tx - 22, baseY + 2.5);
-      ctx.lineTo(tx - 18, baseY - 7);
-      ctx.lineTo(tx - 7, baseY - 5);
-      ctx.lineTo(tx, baseY - 16);
-      ctx.lineTo(tx + 7, baseY - 5);
-      ctx.lineTo(tx + 18, baseY - 7);
-      ctx.lineTo(tx + 22, baseY + 2.5);
-      ctx.quadraticCurveTo(tx, baseY - 1.5, tx - 22, baseY + 2.5);
+      // A true V: two arms rising from the brow to a single centre peak, rather than
+      // the W-ish profile the old path produced.
+      ctx.moveTo(tx - 23, baseY + 2.5);
+      ctx.lineTo(tx - 19, baseY - 8);
+      ctx.lineTo(tx - 8, baseY - 5.5);
+      ctx.lineTo(tx, baseY - 17);
+      ctx.lineTo(tx + 8, baseY - 5.5);
+      ctx.lineTo(tx + 19, baseY - 8);
+      ctx.lineTo(tx + 23, baseY + 2.5);
+      ctx.quadraticCurveTo(tx, baseY - 1.5, tx - 23, baseY + 2.5);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
 
-      // Faceted royal sapphire center cabochon with shape crest emblem!
-      drawFacetedGem(ctx, tx, baseY - 5.5, 4.4, 5.8, '#1e3a8a', '#2563eb', '#93c5fd', 1.8);
-      drawShapeCrestEmblem(ctx, shape, tx, baseY - 5.5, 3.4, '#fef08a', INK);
+      // Brushed streaks along the gold, following the arms. Cheap at bake time and it
+      // is what makes the metal read as brushed rather than as flat yellow.
+      ctx.save();
+      ctx.strokeStyle = withAlpha(GOLD_PALE, 0.5);
+      ctx.lineWidth = 0.8;
+      for (const [ax, ay, bx, by] of [
+        [-20, -6.5, -9, -4.2],
+        [-18, -3.4, -6, -1.6],
+        [9, -4.2, 20, -6.5],
+        [6, -1.6, 18, -3.4],
+      ] as const) {
+        ctx.beginPath();
+        ctx.moveTo(tx + ax, baseY + ay);
+        ctx.lineTo(tx + bx, baseY + by);
+        ctx.stroke();
+      }
+      ctx.restore();
 
-      // Shape-matched seat collar so wings seat flush on every crown topology!
-      drawShapeMatchedSeatCollar(ctx, tx, baseY, 24, geom, '#facc15', INK);
+      // Stepped Norse notches along the circlet's upper edge.
+      ctx.fillStyle = GOLD_DEEP;
+      for (const nx of [-16, -12, 12, 16]) {
+        ctx.fillRect(tx + nx - 1, baseY - 9.4, 2, 2.2);
+      }
+
+      // --- emerald and sapphire crest -------------------------------------
+      // Sapphire centre cabochon with an emerald on either shoulder of the V, so the
+      // crest is two-stone as specified rather than the single blue gem it was.
+      drawFacetedGem(ctx, tx, baseY - 6.2, 4.5, 5.8, '#1e3a8a', '#2563eb', '#93c5fd', 1.8);
+      for (const side of [-1, 1] as const) {
+        drawFacetedGem(
+          ctx,
+          tx + side * 10.5,
+          baseY - 3.4,
+          2.5,
+          3.1,
+          '#064e3b',
+          '#059669',
+          '#6ee7b7',
+          1.2
+        );
+      }
+      drawShapeCrestEmblem(ctx, shape, tx, baseY - 6.2, 3.2, GOLD_PALE, INK);
+
+      // Shape-matched seat collar: per-silhouette conformity lives here, not in the
+      // wing sweep.
+      drawShapeMatchedSeatCollar(ctx, tx, baseY, 24, geom, GOLD, INK);
       ctx.restore();
       return true;
     }
@@ -1458,59 +1586,159 @@ export function drawHyperStylizedHat(
     }
 
     case 'inferno_crown': {
-      // STYLIZED MYTHIC: Jagged obsidian demon-emperor circlet with roaring solar-fire spires!
+      // ================================================================
+      // PYROCLAST PHOENIX CROWN (mythic)
+      //
+      // Obsidian and gunmetal feather-spires fanned from a forged brow band, with
+      // magma channels running the length of each rachis, an orange-gold central
+      // crest, an amber brow jewel and rising embers.
+      //
+      // The previous art was a single jagged silhouette with one orange vein across
+      // it, which at shop-card scale read as a black triangle with a stripe. The
+      // spires are now separate layered feathers, so the crown has a silhouette that
+      // survives being shrunk to a HUD portrait and still reads as a phoenix when
+      // the card hero-frams it at 3x.
+      // ================================================================
       drawCrownShadow(23, 4.0);
-      // Inner roaring solar-fire aura behind obsidian crown
-      const fg = ctx.createLinearGradient(0, baseY - 35, 0, baseY - 4);
-      fg.addColorStop(0, '#fef9c3');
-      fg.addColorStop(0.42, '#fb923c');
-      fg.addColorStop(0.85, '#dc2626');
-      fg.addColorStop(1, '#7f1d1d');
-      ctx.fillStyle = fg;
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.3;
+
+      const MAGMA_HOT = '#ffd166';
+      const MAGMA_MID = '#ff5a00';
+      const MAGMA_DEEP = '#7f1d1d';
+      const OBSIDIAN = '#18181b';
+      const GUNMETAL = '#4b5563';
+
+      // Furnace bloom behind the spires. Additive-ish warmth so the black feathers
+      // separate from a dark arena instead of punching a hole in it.
+      const bloom = ctx.createRadialGradient(tx, baseY - 16, 2, tx, baseY - 16, 30);
+      bloom.addColorStop(0, withAlpha(MAGMA_HOT, 0.5));
+      bloom.addColorStop(0.42, withAlpha(MAGMA_MID, 0.28));
+      bloom.addColorStop(1, withAlpha(MAGMA_DEEP, 0));
+      ctx.fillStyle = bloom;
       ctx.beginPath();
-      ctx.moveTo(tx - 18, baseY - 4);
-      ctx.quadraticCurveTo(tx - 24, baseY - 22, tx - 12, baseY - 31);
-      ctx.lineTo(tx - 6, baseY - 19);
-      ctx.quadraticCurveTo(tx, baseY - 38, tx + 1, baseY - 35);
-      ctx.lineTo(tx + 7, baseY - 19);
-      ctx.quadraticCurveTo(tx + 22, baseY - 30, tx + 18, baseY - 4);
+      ctx.ellipse(tx, baseY - 16, 30, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // --- feather spires -------------------------------------------------
+      // Five pinions: two outer gunmetal, two inner obsidian, one orange-gold crest
+      // in the middle. Drawn outside-in so the crest overlaps last and reads as the
+      // front-most feather.
+      const spires: { dx: number; len: number; wide: number; sweep: number; gold: boolean }[] = [
+        { dx: -17, len: 25, wide: 6.4, sweep: -0.62, gold: false },
+        { dx: 17, len: 25, wide: 6.4, sweep: 0.62, gold: false },
+        { dx: -9, len: 30, wide: 5.8, sweep: -0.3, gold: false },
+        { dx: 9, len: 30, wide: 5.8, sweep: 0.3, gold: false },
+        { dx: 0, len: 34, wide: 6.8, sweep: 0, gold: true },
+      ];
+      for (const sp of spires) {
+        const ox = tx + sp.dx;
+        const oy = baseY - 9;
+        const g = ctx.createLinearGradient(ox, oy, ox + sp.len * Math.sin(sp.sweep), oy - sp.len);
+        if (sp.gold) {
+          // Orange-gold crest: the one feather that is fire rather than charred.
+          g.addColorStop(0, '#b45309');
+          g.addColorStop(0.4, '#ff9e00');
+          g.addColorStop(0.78, MAGMA_HOT);
+          g.addColorStop(1, '#fff7d6');
+        } else {
+          // Charred obsidian root cooling to gunmetal at the tip.
+          g.addColorStop(0, OBSIDIAN);
+          g.addColorStop(0.55, '#27272a');
+          g.addColorStop(1, GUNMETAL);
+        }
+        drawFeatherPinion(ctx, ox, oy, sp.len, sp.wide, sp.sweep, g, INK, 1.7);
+
+        // Magma channel up the rachis: the brief's #ff5a00 -> #ffd166, hottest at the
+        // tip so the feather looks like it is burning from the end inwards.
+        const tipX = ox + sp.len * Math.sin(sp.sweep);
+        const tipY = oy - sp.len * Math.cos(sp.sweep);
+        const ch = ctx.createLinearGradient(ox, oy, tipX, tipY);
+        ch.addColorStop(0, withAlpha(MAGMA_MID, 0.55));
+        ch.addColorStop(0.5, MAGMA_MID);
+        ch.addColorStop(1, MAGMA_HOT);
+        ctx.save();
+        ctx.strokeStyle = ch;
+        ctx.lineWidth = sp.gold ? 1.5 : 1.15;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - sp.len * 0.1);
+        ctx.lineTo(tipX, tipY + sp.len * 0.08);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // --- forged brow band ----------------------------------------------
+      const band = ctx.createLinearGradient(tx - 23, baseY - 14, tx + 23, baseY + 3);
+      band.addColorStop(0, GUNMETAL);
+      band.addColorStop(0.34, '#27272a');
+      band.addColorStop(0.68, OBSIDIAN);
+      band.addColorStop(1, '#3f3f46');
+      ctx.fillStyle = band;
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(tx - 23, baseY + 2.5);
+      ctx.lineTo(tx - 21, baseY - 11);
+      ctx.lineTo(tx - 12, baseY - 7.5);
+      ctx.lineTo(tx - 5, baseY - 13);
+      ctx.lineTo(tx, baseY - 10.5);
+      ctx.lineTo(tx + 5, baseY - 13);
+      ctx.lineTo(tx + 12, baseY - 7.5);
+      ctx.lineTo(tx + 21, baseY - 11);
+      ctx.lineTo(tx + 23, baseY + 2.5);
+      ctx.quadraticCurveTo(tx, baseY - 1.5, tx - 23, baseY + 2.5);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
 
-      // Jagged blackened-obsidian circlet with glowing magma veins
-      ctx.fillStyle = '#18181b';
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 2.6;
+      // Magma channel inlaid along the band, following its forged profile.
+      const inlay = ctx.createLinearGradient(tx - 20, 0, tx + 20, 0);
+      inlay.addColorStop(0, MAGMA_MID);
+      inlay.addColorStop(0.5, MAGMA_HOT);
+      inlay.addColorStop(1, MAGMA_MID);
+      ctx.strokeStyle = inlay;
+      ctx.lineWidth = 1.5;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(tx - 22, baseY + 2.5);
-      ctx.lineTo(tx - 20, baseY - 14);
-      ctx.lineTo(tx - 11, baseY - 6);
-      ctx.lineTo(tx, baseY - 20);
-      ctx.lineTo(tx + 11, baseY - 6);
-      ctx.lineTo(tx + 20, baseY - 14);
-      ctx.lineTo(tx + 22, baseY + 2.5);
-      ctx.quadraticCurveTo(tx, baseY - 1.5, tx - 22, baseY + 2.5);
-      ctx.closePath();
-      ctx.fill();
+      ctx.moveTo(tx - 19, baseY - 6.5);
+      ctx.lineTo(tx - 11, baseY - 4.2);
+      ctx.lineTo(tx, baseY - 6.8);
+      ctx.lineTo(tx + 11, baseY - 4.2);
+      ctx.lineTo(tx + 19, baseY - 6.5);
       ctx.stroke();
 
-      // Molten magma vein trim + solar ruby core
-      ctx.strokeStyle = '#f97316';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(tx - 18, baseY - 2);
-      ctx.lineTo(tx - 11, baseY - 4.5);
-      ctx.lineTo(tx, baseY - 14);
-      ctx.lineTo(tx + 11, baseY - 4.5);
-      ctx.lineTo(tx + 18, baseY - 2);
-      ctx.stroke();
-      drawFacetedGem(ctx, tx, baseY - 6.5, 4.4, 5.8, '#991b1b', '#f97316', '#fef08a', 1.8);
-      drawShapeCrestEmblem(ctx, shape, tx, baseY - 6.5, 2.8, '#f97316', INK);
+      // --- amber brow jewel ----------------------------------------------
+      // Amber rather than the old ruby: the brief asks for it, and a warm stone keeps
+      // the crown's palette in one temperature family instead of introducing a second
+      // competing red.
+      drawFacetedGem(ctx, tx, baseY - 5.6, 4.6, 5.9, '#78350f', '#f59e0b', '#fde68a', 1.9);
+      drawShapeCrestEmblem(ctx, shape, tx, baseY - 5.6, 2.7, MAGMA_HOT, INK);
 
-      // Shape-matched seat collar so the obsidian circlet seats flush on every crown!
+      // --- rising embers --------------------------------------------------
+      // Five, staggered in height and x between the spires, so the crown reads as
+      // actively shedding embers even in a still frame. Their live upward drift is the
+      // rig's mote layer; these are the baked ones that must survive a paused HUD
+      // portrait.
+      const embers: [number, number, number][] = [
+        [-13, -30, 1.5],
+        [-5, -35, 1.15],
+        [3, -33, 1.35],
+        [11, -28, 1.05],
+        [16, -22, 1.5],
+      ];
+      for (const [ex, ey, er] of embers) {
+        const eg = ctx.createRadialGradient(tx + ex, baseY + ey, 0, tx + ex, baseY + ey, er * 2.6);
+        eg.addColorStop(0, '#fff7d6');
+        eg.addColorStop(0.36, MAGMA_HOT);
+        eg.addColorStop(1, withAlpha(MAGMA_MID, 0));
+        ctx.fillStyle = eg;
+        ctx.beginPath();
+        ctx.arc(tx + ex, baseY + ey, er * 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Shape-matched seat collar so the crown seats flush on every silhouette.
+      // Shading is applied once for the whole registry by `applyHatShading` in
+      // `getHatTexture`, not per hat here.
       drawShapeMatchedSeatCollar(ctx, tx, baseY, 23, geom, '#7f1d1d', INK);
       ctx.restore();
       return true;
@@ -1811,38 +2039,86 @@ export function drawHyperStylizedHat(
     }
 
     case 'pixel_knight': {
-      // PIXEL_256: Authentic stepped 2px pixel-grid crusader great-helm + crimson pixel plume!
+      // ================================================================
+      // 256-BIT BASCINET (core, pixel256)
+      //
+      // A stepped pixel bascinet: pointed skull-cap over a hinged visor, in a
+      // three-tone steel ramp with warm/cool edge separation, glinting vision
+      // slits and rivet pixels along the brow and visor seam.
+      //
+      // The old art was a crusader great-helm with a brass cross across the face,
+      // which is a different helmet and hid the eyes behind a solid bar. The
+      // visor now sits low with two clear slits, so the fighter's eyes stay
+      // readable through the helm -- the same requirement the eye-shop cards have.
+      // ================================================================
       drawCrownShadow(21, 3.6);
       const P = 2;
       const pxRect = (gx: number, gy: number, gw: number, gh: number, col: string) => {
         ctx.fillStyle = col;
         ctx.fillRect(Math.round(tx + gx * P), Math.round(baseY + gy * P), gw * P, gh * P);
       };
-      // Stepped crimson pixel plume arcing off top of helm
-      pxRect(-3, -17, 6, 2, INK);
-      pxRect(-2, -16, 5, 2, '#ef4444');
-      pxRect(1, -15, 6, 2, '#dc2626');
-      pxRect(4, -13, 5, 3, '#991b1b');
-      pxRect(-1, -17, 3, 1, '#fda4af');
 
-      // Stepped dark-ink outer silhouette of crusader helm
-      pxRect(-10, -12, 20, 14, INK);
-      pxRect(-8, -14, 16, 2, INK);
-      // Bayer-dithered brushed steel helm dome
-      fillBayerPixelBand(ctx, tx - 9 * P, baseY - 13 * P, 18 * P, 14 * P, '#cbd5e1', '#64748b', P);
-      // Bright steel highlight column on left
-      pxRect(-7, -12, 3, 11, '#f8fafc');
-      // 24K brass pixel cross-guard on faceplate & brow
-      pxRect(-9, -6, 18, 2, '#facc15');
-      pxRect(-1, -12, 2, 12, '#facc15');
-      pxRect(-1, -6, 2, 2, '#fef9c3');
-      // Dark iron visor eye-slits
+      const STEEL_HI = '#f8fafc';
+      const STEEL_MID = '#cbd5e1';
+      const STEEL_LO = '#64748b';
+      const STEEL_DEEP = '#334155';
+      // Warm bounce on the shadow side, cool key on the lit side. Separating the two
+      // edges by temperature is what stops a grey helm reading as a flat grey box.
+      const COOL_EDGE = '#bfdbfe';
+      const WARM_EDGE = '#fcd9a8';
+
+      // --- compact crimson stepped plume ----------------------------------
+      pxRect(-3, -18, 6, 2, INK);
+      pxRect(-2, -17, 5, 2, '#ef4444');
+      pxRect(1, -16, 5, 2, '#dc2626');
+      pxRect(3, -14, 4, 2, '#991b1b');
+      pxRect(-1, -18, 3, 1, '#fda4af');
+
+      // --- pointed bascinet skull-cap, stepped ----------------------------
+      // Ink silhouette first, then the steel ramp inside it. Each row is narrower
+      // than the one below, which is what makes the cap pointed rather than domed.
+      pxRect(-5, -16, 10, 2, INK);
+      pxRect(-7, -14, 14, 2, INK);
+      pxRect(-9, -12, 18, 2, INK);
+      pxRect(-10, -10, 20, 8, INK);
+      fillBayerPixelBand(ctx, tx - 9 * P, baseY - 15 * P, 18 * P, 13 * P, STEEL_MID, STEEL_LO, P);
+      // Three-tone ramp: highlight column top-left, mid across the body, deep steel
+      // down the right, in the registry's single light direction.
+      pxRect(-6, -15, 2, 12, STEEL_HI);
+      pxRect(-4, -14, 2, 11, STEEL_MID);
+      pxRect(5, -13, 3, 10, STEEL_DEEP);
+      pxRect(3, -14, 2, 11, STEEL_LO);
+      // Warm/cool edge separation on the two vertical extremes.
+      pxRect(-8, -12, 1, 9, COOL_EDGE);
+      pxRect(8, -12, 1, 9, WARM_EDGE);
+
+      // --- hinged visor, sitting low so the eyes stay clear ----------------
+      pxRect(-10, -6, 20, 2, INK);
+      pxRect(-9, -5, 18, 3, STEEL_LO);
+      pxRect(-9, -5, 18, 1, STEEL_MID);
+      pxRect(-8, -4, 16, 1, STEEL_HI);
+      // Vision slits, cut through the visor rather than painted over the face.
       pxRect(-7, -4, 5, 2, INK);
       pxRect(2, -4, 5, 2, INK);
-      drawShapeCrestEmblem(ctx, shape, tx, baseY - 4, 3.0, '#f8fafc', INK);
+      // Slit glints: one bright pixel at the inner top corner of each slit, which is
+      // what makes a dark slot read as an opening catching light.
+      pxRect(-7, -4, 1, 1, '#e0f2fe');
+      pxRect(2, -4, 1, 1, '#e0f2fe');
 
-      // Shape-matched seat collar so the great-helm seats flush on every crown!
-      drawShapeMatchedSeatCollar(ctx, tx, baseY, 21, geom, '#cbd5e1', INK);
+      // --- rivet pixels along the brow band and visor seam -----------------
+      pxRect(-9, -7, 1, 1, STEEL_HI);
+      pxRect(-5, -7, 1, 1, STEEL_HI);
+      pxRect(0, -7, 1, 1, STEEL_HI);
+      pxRect(4, -7, 1, 1, STEEL_HI);
+      pxRect(8, -7, 1, 1, WARM_EDGE);
+      // A rivet row reads better slightly warm on the shadow side.
+      pxRect(-8, -2, 1, 1, STEEL_MID);
+      pxRect(7, -2, 1, 1, WARM_EDGE);
+
+      drawShapeCrestEmblem(ctx, shape, tx, baseY - 9, 2.6, STEEL_HI, INK);
+
+      // Shape-matched seat collar so the bascinet seats flush on every crown.
+      drawShapeMatchedSeatCollar(ctx, tx, baseY, 21, geom, STEEL_MID, INK);
       ctx.restore();
       return true;
     }
@@ -1887,47 +2163,146 @@ export function drawHyperStylizedHat(
     }
 
     case 'pixel_glitch_god': {
-      // PIXEL_256 MYTHIC: Reality-tearing RGB-split sovereign pixel crown + corrupted scanlines!
+      // ================================================================
+      // 256-BIT OVERLORD CORONA (mythic, pixel256)
+      //
+      // Pixel-stepped prongs in dark titanium over royal violet, each carrying a
+      // 1px rim bevel in gold, magenta or cyan; a neon eye-core gem at the centre
+      // and three pixel diamond shards orbiting above the corona.
+      //
+      // The old art was an obsidian block with three neon bars and some scanline
+      // tears, which lost its silhouette entirely against the dark card background
+      // the moment it was shrunk. The prongs are now stepped and separately
+      // bevelled, so the corona has a readable outline at HUD-portrait size and the
+      // RGB split reads as rim light on metal rather than as smeared ghosts.
+      // ================================================================
       drawCrownShadow(22, 3.8);
       const P = 2;
       const pxRect = (gx: number, gy: number, gw: number, gh: number, col: string) => {
         ctx.fillStyle = col;
         ctx.fillRect(Math.round(tx + gx * P), Math.round(baseY + gy * P), gw * P, gh * P);
       };
-      // Offset RGB chromatic ghost crowns (-2px cyan left, +2px magenta right!)
-      pxRect(-13, -12, 5, 9, 'rgba(0, 245, 212, 0.78)');
-      pxRect(-3, -17, 4, 12, 'rgba(0, 245, 212, 0.72)');
-      pxRect(9, -12, 5, 9, 'rgba(255, 42, 133, 0.78)');
-      pxRect(0, -16, 4, 11, 'rgba(255, 42, 133, 0.72)');
 
-      // Obsidian void core pixel crown
-      pxRect(-11, -10, 22, 12, INK);
-      pxRect(-10, -14, 3, 5, INK);
-      pxRect(-2, -18, 4, 9, INK);
-      pxRect(7, -14, 3, 5, INK);
+      const TITAN_HI = '#5b6478';
+      const TITAN_MID = '#2b2f3a';
+      const TITAN_LO = '#1a1d26';
+      const VIOLET = '#6d28d9';
+      const VIOLET_DEEP = '#4c1d95';
+      const NEON_CYAN = '#00f5d4';
+      const NEON_MAGENTA = '#ff2a85';
+      const NEON_GOLD = '#fde047';
 
-      fillBayerPixelBand(ctx, tx - 10 * P, baseY - 9 * P, 20 * P, 10 * P, '#1e1b4b', '#090d16', P);
-      // White-hot reality-rift pixel spires & scanline tears
-      pxRect(-9, -13, 2, 8, '#00f5d4');
-      pxRect(-1, -17, 2, 12, '#ffffff');
-      pxRect(7, -13, 2, 8, '#ff2a85');
-      // Horizontal glitch scanline tears
-      pxRect(-14, -7, 8, 1, '#00f5d4');
-      pxRect(6, -5, 9, 1, '#ff2a85');
-      pxRect(-5, -3, 10, 1, '#fde047');
-      // Floating corrupted pixel blocks above spires
-      pxRect(-12, -17, 2, 2, '#00f5d4');
-      pxRect(10, -17, 2, 2, '#ff2a85');
-      pxRect(0, -20, 2, 2, '#ffffff');
-      drawShapeCrestEmblem(ctx, shape, tx, baseY - 6, 3.0, '#ffffff', INK);
+      // --- chromatic ghost offset -----------------------------------------
+      // Kept, but pulled in and dimmed: it is the hat's identity, and at the old
+      // 0.78 alpha it read as two extra crowns rather than as a fringe.
+      pxRect(-13, -12, 4, 9, withAlpha(NEON_CYAN, 0.42));
+      pxRect(-3, -17, 3, 12, withAlpha(NEON_CYAN, 0.36));
+      pxRect(9, -12, 4, 9, withAlpha(NEON_MAGENTA, 0.42));
+      pxRect(1, -16, 3, 11, withAlpha(NEON_MAGENTA, 0.36));
 
-      // Shape-matched seat collar so the glitch-god crown seats flush on every crown!
-      drawShapeMatchedSeatCollar(ctx, tx, baseY, 22, geom, '#1e1b4b', INK);
+      // --- five pixel-stepped prongs --------------------------------------
+      // Stepped means each prong is a staircase of 2px rows rather than a solid
+      // column, which is the pixel-art equivalent of a taper.
+      const prongs: { dx: number; h: number; w: number; rim: string }[] = [
+        { dx: -10, h: 9, w: 3, rim: NEON_CYAN },
+        { dx: -5, h: 13, w: 3, rim: NEON_GOLD },
+        { dx: -1, h: 17, w: 4, rim: NEON_MAGENTA },
+        { dx: 4, h: 13, w: 3, rim: NEON_GOLD },
+        { dx: 8, h: 9, w: 3, rim: NEON_MAGENTA },
+      ];
+      for (const pr of prongs) {
+        // Ink outline, then the titanium ramp, then the violet core.
+        pxRect(pr.dx - 1, -pr.h - 1, pr.w + 2, pr.h + 2, INK);
+        pxRect(pr.dx, -pr.h, pr.w, pr.h, TITAN_LO);
+        // Three-tone ramp down the prong: lit on the left, deep on the right.
+        pxRect(pr.dx, -pr.h, 1, pr.h, TITAN_HI);
+        pxRect(pr.dx + 1, -pr.h, 1, pr.h, TITAN_MID);
+        // Royal violet core showing through the stepped notch.
+        pxRect(pr.dx + 1, -pr.h + 3, pr.w - 2, pr.h - 5, VIOLET_DEEP);
+        pxRect(pr.dx + 1, -pr.h + 4, pr.w - 2, 2, VIOLET);
+        // 1px rim bevel, per-prong colour: this is the RGB split, now on the metal's
+        // edge instead of floating beside it.
+        pxRect(pr.dx, -pr.h, 1, pr.h, withAlpha(pr.rim, 0.9));
+        pxRect(pr.dx, -pr.h, pr.w, 1, withAlpha(pr.rim, 0.75));
+      }
+
+      // --- corona band ------------------------------------------------------
+      pxRect(-12, -6, 24, 8, INK);
+      fillBayerPixelBand(ctx, tx - 11 * P, baseY - 5 * P, 22 * P, 6 * P, VIOLET_DEEP, '#090d16', P);
+      pxRect(-11, -5, 22, 1, TITAN_HI);
+      pxRect(-11, -1, 22, 1, NEON_GOLD);
+      // Gold rim bevel along the band's top-left, magenta along its bottom-right.
+      pxRect(-12, -6, 1, 8, withAlpha(NEON_GOLD, 0.85));
+      pxRect(11, -6, 1, 8, withAlpha(NEON_MAGENTA, 0.85));
+
+      // --- neon eye-core gem ------------------------------------------------
+      // An eye rather than a diamond: a lens-shaped neon core with a dark pupil slot,
+      // so the corona looks like it is looking at you. Baked glow, no shadowBlur.
+      const eyeY = baseY - 3 * P;
+      const eyeGlow = ctx.createRadialGradient(tx, eyeY, 0, tx, eyeY, 9);
+      eyeGlow.addColorStop(0, withAlpha(NEON_CYAN, 0.85));
+      eyeGlow.addColorStop(0.5, withAlpha(VIOLET, 0.4));
+      eyeGlow.addColorStop(1, withAlpha(VIOLET_DEEP, 0));
+      ctx.fillStyle = eyeGlow;
+      ctx.fillRect(tx - 9, eyeY - 9, 18, 18);
+      ctx.fillStyle = NEON_CYAN;
+      ctx.beginPath();
+      ctx.moveTo(tx - 6, eyeY);
+      ctx.lineTo(tx, eyeY - 3.4);
+      ctx.lineTo(tx + 6, eyeY);
+      ctx.lineTo(tx, eyeY + 3.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      // Pupil slot and a single white catch-light.
+      pxRect(-1, -3, 2, 3, '#0b1020');
+      pxRect(-2, -4, 1, 1, '#ffffff');
+
+      // --- three orbiting pixel diamond shards ------------------------------
+      // Staggered in height and x so they read as an orbit rather than as a row, and
+      // each carries its own rim colour to continue the RGB split above the corona.
+      const shards: { dx: number; dy: number; s: number; col: string }[] = [
+        { dx: -14, dy: -15, s: 2, col: NEON_CYAN },
+        { dx: 0, dy: -20, s: 2.5, col: NEON_GOLD },
+        { dx: 14, dy: -15, s: 2, col: NEON_MAGENTA },
+      ];
+      for (const sh of shards) {
+        const sx = tx + sh.dx;
+        const sy = baseY + sh.dy;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = INK;
+        ctx.fillRect(-sh.s - 0.7, -sh.s - 0.7, sh.s * 2 + 1.4, sh.s * 2 + 1.4);
+        ctx.fillStyle = sh.col;
+        ctx.fillRect(-sh.s, -sh.s, sh.s * 2, sh.s * 2);
+        // One bright corner pixel per shard, so each reads as a cut facet.
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(-sh.s, -sh.s, sh.s * 0.8, sh.s * 0.8);
+        ctx.restore();
+      }
+
+      // Horizontal scanline tears, kept short so they read as corruption on the metal
+      // rather than as stripes across the card.
+      pxRect(-13, -8, 6, 1, withAlpha(NEON_CYAN, 0.8));
+      pxRect(7, -6, 6, 1, withAlpha(NEON_MAGENTA, 0.8));
+      pxRect(-4, -1, 8, 1, withAlpha(NEON_GOLD, 0.7));
+
+      drawShapeCrestEmblem(ctx, shape, tx, baseY - 12, 2.8, '#ffffff', INK);
+
+      // Shape-matched seat collar so the corona seats flush on every crown.
+      drawShapeMatchedSeatCollar(ctx, tx, baseY, 22, geom, VIOLET_DEEP, INK);
       ctx.restore();
       return true;
     }
 
     default:
+      // Release the crown clip before returning. Every handled case does, and the
+      // caller now shades the hat AFTER this function returns, so an unbalanced state
+      // here would apply that shading inside a stale clip.
+      ctx.restore();
       return false;
   }
 }

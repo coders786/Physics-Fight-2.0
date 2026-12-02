@@ -65,9 +65,19 @@ export interface PhysicsTuningConfig {
 export const DEFAULT_PHYSICS_TUNING: Readonly<PhysicsTuningConfig> = Object.freeze({
   pxPerMeter: 42,
   gravityY: 1.04,
-  knockbackGlobalScale: 0.10,
+  // Recalibrated for the weight-scaled solver's rational mass divisor
+  // (targetMass * 0.65 + 0.35) on the new archetype mass scale.
+  //
+  // Derived numerically, not guessed: for each of the 20 shapes we solve for the
+  // G that makes the new solver reproduce the *pre-recalibration* launch exactly,
+  //   G_shape = 0.10 * (3.6 / oldMass) ^ 0.78 * (0.65 * newMass + 0.35)
+  // which spans 0.0964 (TORUS) .. 0.1160 (VALKYRIE). The two mass curves have
+  // different shapes, so no single G matches all 20; 0.1062 is the minimax
+  // optimum, holding the worst per-shape launch deviation to 9.25% with a +1.58%
+  // mean bias. `tests/physicsCalibration.test.ts` pins that bound.
+  knockbackGlobalScale: 0.1062,
   damageKnockbackScaling: 0.28,
-  referenceMass: 3.6,
+  referenceMass: 1.11,
   massInertiaExponent: 0.78,
   maxFighterSpeedStep: 11.0,
   runSpeedScale: 0.82,
@@ -106,9 +116,165 @@ export function resetPhysicsTuning(): PhysicsTuningConfig {
   return liveTuning;
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Pillar 10 — Balanced gameplay guardrails                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Hard simulation guardrails, centralised here alongside the rest of the tunable
+ * physics config so balance stays tight and competitive.
+ *
+ * These are *safety* limits, not feel parameters: they exist so no combination of
+ * knockback, recoil, yeet, blast and K.O. launch can ever push a body fast enough
+ * to glitch out of the simulation or tunnel through geometry.
+ */
+export const PHYSICS_GUARDRAILS = Object.freeze({
+  /** Terminal velocity for regular combat, px/s. */
+  maxSpeedPxS: 1650,
+  /** Higher ceiling reserved for the `KO_LAUNCHING` ragdoll phase, px/s. */
+  maxKoSpeedPxS: 2200,
+  /** Maximum angular velocity, rad/s. */
+  maxOmegaRadS: 22,
+  /** Cap on consecutive un-actionable hitstun, ms (anti-stunlock). */
+  maxConsecutiveHitstunMs: 900,
+  /** Brief invulnerability granted when crushed/pinned, ms (anti-wall-pin). */
+  crushIFramesMs: 180,
+  /**
+   * Impact speed above which a BOUNCE-class fighter engages its high restitution.
+   * Below this, standing still must never produce uncontrollable bouncing.
+   */
+  bounceEngageSpeedPxS: 420,
+  /** Restitution used below the engage threshold (a controlled, dead-ish settle). */
+  bounceRestingRestitution: 0.12,
+});
+
+/**
+ * Clamp a velocity to the terminal cap, preserving direction.
+ * `ko` selects the higher `KO_LAUNCHING` ceiling.
+ */
+export function clampToTerminalVelocity(
+  vx: number,
+  vy: number,
+  ko = false
+): { vx: number; vy: number; clamped: boolean } {
+  const cap = ko ? PHYSICS_GUARDRAILS.maxKoSpeedPxS : PHYSICS_GUARDRAILS.maxSpeedPxS;
+  const speed = Math.hypot(vx, vy);
+  if (!Number.isFinite(speed) || speed <= cap || speed <= 1e-9) {
+    return { vx, vy, clamped: false };
+  }
+  const k = cap / speed;
+  return { vx: vx * k, vy: vy * k, clamped: true };
+}
+
+/** Clamp angular velocity to the guardrail ceiling, preserving sign. */
+export function clampOmega(omega: number): number {
+  const cap = PHYSICS_GUARDRAILS.maxOmegaRadS;
+  if (!Number.isFinite(omega)) return 0;
+  return Math.min(cap, Math.max(-cap, omega));
+}
+
+/**
+ * Anti-stunlock: total consecutive un-actionable hitstun is capped, so a
+ * multi-hit combo can never chain into an inescapable lock.
+ *
+ * `alreadyAccruedMs` is the un-actionable time the fighter has served in this
+ * chain; the returned value is the stun actually allowed for the new hit.
+ */
+export function resolveConsecutiveHitstun(
+  requestedMs: number,
+  alreadyAccruedMs: number
+): number {
+  const cap = PHYSICS_GUARDRAILS.maxConsecutiveHitstunMs;
+  const want = Number.isFinite(requestedMs) ? Math.max(0, requestedMs) : 0;
+  const served = Number.isFinite(alreadyAccruedMs) ? Math.max(0, alreadyAccruedMs) : 0;
+  return Math.max(0, Math.min(want, cap - served));
+}
+
+/** True when the anti-stunlock cap has been reached and further stun is refused. */
+export function isStunlockCapped(alreadyAccruedMs: number): boolean {
+  return alreadyAccruedMs >= PHYSICS_GUARDRAILS.maxConsecutiveHitstunMs;
+}
+
+/**
+ * Anti-wall-pin: a fighter crushed simultaneously between two solid surfaces, or
+ * pinned by a multi-hit hazard, gets brief i-frames so the pin cannot become an
+ * unavoidable damage loop.
+ */
+export function shouldGrantCrushIFrames(opts: {
+  /** True when solid contact is detected on opposing sides this tick. */
+  crushedBetweenSurfaces: boolean;
+  /** Count of hazard hits landed within the current pin window. */
+  hazardHitsInWindow: number;
+  /** Ms of i-frames already active. */
+  activeIFramesMs: number;
+}): boolean {
+  if (opts.activeIFramesMs > 0) return false;
+  if (opts.crushedBetweenSurfaces) return true;
+  return opts.hazardHitsInWindow >= 3;
+}
+
+/**
+ * Class equilibrium for BOUNCE archetypes: high restitution only engages on
+ * genuinely high-velocity hits and dives, so a BOUNCE fighter trying to stand
+ * still settles instead of pinging around uncontrollably.
+ */
+export function restitutionForImpact(
+  bounceClassRestitution: number,
+  impactSpeedPxS: number
+): number {
+  const g = PHYSICS_GUARDRAILS;
+  const speed = Number.isFinite(impactSpeedPxS) ? Math.abs(impactSpeedPxS) : 0;
+  if (speed < g.bounceEngageSpeedPxS) return g.bounceRestingRestitution;
+  // Ramp smoothly into the authored restitution across the engage band so there
+  // is no visible discontinuity at the threshold.
+  const t = Math.min(1, (speed - g.bounceEngageSpeedPxS) / 260);
+  return g.bounceRestingRestitution + t * (bounceClassRestitution - g.bounceRestingRestitution);
+}
+
+/**
+ * Class equilibrium for HEAVY archetypes: jump impulse is mass-compensated so a
+ * heavy fighter clears a sensible height instead of sinking like a stone, without
+ * making it jump as floatily as a SPEED fighter.
+ *
+ * `exponent < 1` means compensation is deliberately partial — heavies still jump
+ * noticeably lower, they just aren't rooted to the floor.
+ */
+export function jumpImpulseForMass(
+  baseImpulsePxS: number,
+  mass: number,
+  referenceMass: number,
+  exponent = 0.62
+): number {
+  const m = Number.isFinite(mass) ? Math.max(0.2, mass) : referenceMass;
+  const ref = Number.isFinite(referenceMass) && referenceMass > 0 ? referenceMass : 1.08;
+  const base = Number.isFinite(baseImpulsePxS) ? Math.max(0, baseImpulsePxS) : 0;
+  return base * Math.pow(ref / m, exponent);
+}
+
+/**
+ * Class equilibrium for SPEED archetypes: crisp air control. Air acceleration
+ * retention is higher for light/fast shapes so they can genuinely redirect
+ * mid-air, while heavies keep momentum-heavy, committed arcs.
+ */
+export function airControlForMass(mass: number, referenceMass: number): number {
+  const m = Number.isFinite(mass) ? Math.max(0.2, mass) : referenceMass;
+  const ref = Number.isFinite(referenceMass) && referenceMass > 0 ? referenceMass : 1.08;
+  // Lighter than reference -> more air control, clamped to a playable band.
+  return Math.min(1.35, Math.max(0.72, Math.pow(ref / m, 0.4)));
+}
+
+
 /**
  * Computes physically grounded Newtonian knockback delta-V (`dvx`, `dvy` in Matter units/step)
  * from raw impulse inputs, fighter mass, and remaining HP ratio.
+ *
+ * @deprecated Superseded by `CombatFeel.computeWeightScaledKnockback`, which is
+ * now the live solver on the `Fighter.takeHit` path and uses the rational mass
+ * divisor `(targetMass * 0.65 + 0.35)` instead of this power-law
+ * `(referenceMass / targetMass) ^ massInertiaExponent` model. Retained because it
+ * is the calibration reference the current `knockbackGlobalScale` (0.1062) was
+ * derived against, and so the two mass curves can still be A/B compared. Do not
+ * add new call sites.
  */
 export function computeGroundedKnockback(
   rawKnockX: number,
@@ -118,7 +284,9 @@ export function computeGroundedKnockback(
   extraMultiplier = 1.0
 ): { vx: number; vy: number } {
   const t = liveTuning;
-  const safeMass = Math.max(1.6, Number.isFinite(targetMass) ? targetMass : t.referenceMass);
+  // Floor is expressed on the recalibrated archetype mass scale (HEAVY 1.45-1.75,
+  // TECH 1.05, SPEED 0.80-0.90, BOUNCE 0.75-0.88), where 1.11 is the roster mean.
+  const safeMass = Math.max(0.5, Number.isFinite(targetMass) ? targetMass : t.referenceMass);
   const massFactor = Math.pow(t.referenceMass / safeMass, t.massInertiaExponent);
   const hurtScale = 1 + (1 - Math.max(0, Math.min(1, hpRatioAfterHit))) * t.damageKnockbackScaling;
   const scale = t.knockbackGlobalScale * massFactor * hurtScale * extraMultiplier;

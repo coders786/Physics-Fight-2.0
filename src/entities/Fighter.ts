@@ -8,10 +8,56 @@ import {
 } from '../gfx/ProceduralTextures';
 import { JuiceManager } from '../systems/JuiceManager';
 import {
-  computeGroundedKnockback,
+  applyDirectionalInfluence,
+  computeHitstopMs,
+  computeHitstunMs,
+  computeWeightScaledKnockback,
+  knockbackVector,
+  TECH_WINDOW_MS,
+} from '../systems/CombatFeel';
+import {
   getPhysicsTuning,
+  isStunlockCapped,
+  PHYSICS_GUARDRAILS,
+  resolveConsecutiveHitstun,
+  shouldGrantCrushIFrames,
   stepRealVelocityDamping,
 } from '../systems/PhysicsTuning';
+import {
+  pxPerSecToStep,
+  SLOP_PX,
+  stepToPxPerSec,
+} from '../systems/RigidBodyCore';
+import {
+  beginKoLaunch,
+  initialKoState,
+  registerKoBounce,
+  resolveKoFinish,
+  type KoFinish,
+  type KoLaunch,
+  type KoLaunchState,
+} from '../systems/KoLaunch';
+import {
+  GUARD_BREAK_STAGGER_MS,
+  PARRY_HITSTOP_MS,
+  PARRY_WINDOW_MS,
+  resolveParryMelee,
+  resolveShieldBlock,
+  shouldAwardGuardReward,
+  SHIELD_ENERGY_PER_IMPULSE,
+  type ShieldThreat,
+} from '../systems/GuardPhysics';
+import {
+  advanceCoyote,
+  advanceJumpBuffer,
+  computeWallKickImpulse,
+  isWallKickEligible,
+  shouldEmitSkidSparks,
+  surfaceFrictionFor,
+  WALL_KICK_COOLDOWN_MS,
+  type SurfaceMaterial,
+} from '../systems/GroundPhysics';
+import { formatDamagePopup } from '../systems/UiText';
 import {
   DamageCauseEvent,
   FighterLoadout,
@@ -21,6 +67,14 @@ import {
   WeaponId,
 } from '../types';
 import { ExpressiveRig } from './ExpressiveRig';
+import { TRAUMA_PERFECT_PARRY } from '../systems/CameraRig';
+import {
+  CONTACT_SHADOW_FADE_HEIGHT_PX,
+  contactShadowFactor,
+} from '../gfx/StageDepth';
+import type { ArenaId } from '../types';
+import { biomeKitForArena } from '../gfx/BiomeKits';
+import { cssToHex } from '../systems/UiText';
 
 export class Fighter {
   public readonly slot: number;
@@ -80,13 +134,95 @@ export class Fighter {
   public attackCooldownMs = 0;
   public portalCooldownMs = 0;
   public wallSlamCooldownMs = 0;
+  /**
+   * Milliseconds since the tech input was last pressed, or `null` when the buffer
+   * has expired. Read by the wall-slam branch in `BattleScene` and fed straight
+   * into `resolveSurfaceSlam` as `msSinceTechInput`.
+   */
+  public techInputAgeMs: number | null = null;
+  /**
+   * `KO_LAUNCHING` state machine (pillar 9). A lethal blow no longer pops
+   * `LAUNCHED!! K.O.!!` in place on the floor: the body is genuinely launched,
+   * flies the arena, and the clean K.O. burst only fires once this resolves.
+   */
+  public koLaunch: KoLaunchState = initialKoState();
+  /** Callout held back until the launch resolves. */
+  public koReasonWord = 'KO!!';
+  /** Previous ragdoll velocity (Matter steps), for ricochet detection. */
+  private koPrevVx = 0;
+  private koPrevVy = 0;
+  /** Guard-broken stagger from being perfectly parried: `canAttack = false`. */
+  public guardBrokenMs = 0;
+  /**
+   * Remaining live window of the current melee swing (pillar 4). Two rival
+   * fighters whose swing windows overlap in contact resolve a `CLANG!!` clash
+   * instead of both attacks silently trading through each other.
+   */
+  public meleeSwingMs = 0;
+  /** Weapon-tip swing speed in px/s, the momentum term for a clash. */
+  public meleeSwingSpeedPxS = 0;
+  /** Mass of the swung weapon, the other momentum term. */
+  public meleeWeaponMass = 1;
+  /** One clash per pair of swings, so a single exchange can't rattle repeatedly. */
+  public clashCooldownMs = 0;
+  /** Throttles skid-spark emission while braking across a low-grip surface. */
+  private skidSparkCooldownMs = 0;
+  /**
+   * True when Fire/Interact was pressed on the most recent tick. Latched here so
+   * `WeaponSystem` can tell a shield *catch* from a plain *deflect* when parrying
+   * a thrown weapon, without needing the input state plumbed through (pillar 6).
+   */
+  public fireOrInteractLatch = false;
+  /** Ms since the shield was raised, driving the 130ms perfect-parry window. */
+  public shieldRaisedMs = 0;
   public wallSlideNormalX = 0;
+  /** Per-wall cooldown for `WALL KICK!`, so one ledge cannot re-trigger endlessly. */
+  public wallKickCooldownMs = 0;
+  /** Vertical extent of the surface currently being wall-probed, in px. */
+  public wallContactHeightPx = 0;
+  /** Result of this tick's strict geometric wall-kick eligibility test. */
+  public wallKickEligible = false;
+  /**
+   * Milliseconds of hitstun actually served in the current unbroken chain. Decays
+   * whenever a tick passes without stun, so `maxConsecutiveHitstunMs` (900) caps
+   * the *chain* rather than the fighter's whole life.
+   */
+  public hitstunServedMs = 0;
+  /** Consecutive stun ticks, used to detect an inescapable lock. */
+  public consecutiveStunTicks = 0;
+  /**
+   * Remaining invulnerability from a wall/hazard pin (pillar 10). A fighter
+   * crushed between two solids, or hit repeatedly by a hazard they cannot leave,
+   * gets brief i-frames so the pin cannot become an unavoidable damage loop.
+   */
+  public invulnerableMs = 0;
+  /** Hazard/blast hits absorbed inside the current pin window. */
+  private hazardHitsInWindow = 0;
+  /** Rolling window that `hazardHitsInWindow` counts inside, ms. */
+  private hazardWindowMs = 0;
+  /** Ms since this fighter last performed a `WALL KICK!` (per-wall cooldown). */
+  public wallKickTimerMs = Infinity;
+  /** True when something overhead is pinning this fighter down. */
+  public overheadContact = false;
   public inWater = false;
   private waterSplashCooldownMs = 0;
   private wallDustTimerMs = 0;
   public lastAttackerSlot: number | null = null;
   public lastDamageCause = '';
   public onDamageTaken?: (ev: DamageCauseEvent) => void;
+  /**
+   * Emitted on every landed hit so the battle scene can run a real hitstop freeze.
+   *
+   * Carries the victim, the attacker (when known) and a freeze duration derived
+   * from impact energy. This replaces the old write-only `BattleScene.hitstopMs`
+   * accumulator, which was fed by a dozen call sites and decayed every frame but
+   * never actually gated the simulation, input or rendering.
+   */
+  public onImpactFreeze?: (
+    victim: Fighter,
+    attacker: Fighter | null,
+    durationMs: number
+  ) => void;
   public onIceSurface = false;
   public surfaceHazardCooldownMs = 0;
   public inRestZone = false;
@@ -128,6 +264,11 @@ export class Fighter {
   private stamFillBar: Phaser.GameObjects.Image;
   private manaFillBar: Phaser.GameObjects.Image;
   private nameLabel: Phaser.GameObjects.Text;
+  /** Pillar 6 — arena this fighter was spawned into (for material-matched dust). */
+  private arenaId: ArenaId | null = null;
+  /** Memoised biome dust tint; the kit is immutable for the life of a match. */
+  private cachedDustTint: number | undefined = undefined;
+  private cachedDustResolved = false;
   private lastLabelStr = '';
   private hurtFloatTxt: Phaser.GameObjects.Text | null = null;
 
@@ -145,6 +286,13 @@ export class Fighter {
       isBoss?: boolean;
       isMinion?: boolean;
       existingStats?: FighterMatchStats;
+      /**
+       * Pillar 6 — the arena this fighter is spawned into, so landing dust can be
+       * material-matched to the surface. Passed in rather than read back off the
+       * scene because `scene` is typed as a bare `Phaser.Scene`, which has no
+       * `arena` member.
+       */
+      arenaId?: ArenaId;
     }
   ) {
     this.scene = scene;
@@ -157,6 +305,7 @@ export class Fighter {
     this.isMinion = Boolean(opts.isMinion);
     this.loadout = { ...opts.loadout };
     this.spec = getShapeSpec(opts.loadout.shape);
+    this.arenaId = opts.arenaId ?? null;
 
     if (this.isBoss) {
       this.maxHp = 560;
@@ -339,6 +488,10 @@ export class Fighter {
       restitution: effBounce,
       friction: this.getBaseFriction(),
       frictionAir: this.spec.id === 'ghost' ? 0.02 : 0.0105,
+      // Penetration tolerance for positional correction. Matter ships 0.05; the
+      // requested 0.5px lets resting contacts settle inside a small band instead
+      // of being pushed apart every tick, which is what produces the buzz.
+      slop: SLOP_PX,
       label: `fighter_${this.slot}`,
     };
 
@@ -385,7 +538,10 @@ export class Fighter {
     let b: MatterJS.BodyType;
     if (this.isBoss) {
       b = makeAlignedPoly(8, 68, Math.PI / 8);
-      bodyApi.setMass(b, 13);
+      // Recalibrated onto the archetype mass scale (was 13 on the old ~3.2x
+      // heavier roster scale); keeps the boss ~3.7x a HEAVY fighter.
+      bodyApi.setMass(b, 4.02);
+      b.slop = SLOP_PX;
       this.scene.matter.world.add(b);
       return b;
     }
@@ -559,6 +715,9 @@ export class Fighter {
       b,
       this.spec.mass * (this.isMinion ? 0.65 : 1)
     );
+    // Compound parents do not inherit `slop` from their parts, so set it on the
+    // assembled body too.
+    b.slop = SLOP_PX;
     this.scene.matter.world.add(b);
     return b;
   }
@@ -761,7 +920,8 @@ export class Fighter {
   }
 
   public capturePrevPose(): void {
-    if (!this.alive) return;
+    // A launched ragdoll is dead but still flying, so it must keep interpolating.
+    if (!this.alive && !this.koLaunching) return;
     this.prevX = this.x;
     this.prevY = this.y;
     this.prevAngle = this.body.angle;
@@ -772,7 +932,7 @@ export class Fighter {
     camZoom = 1,
     shadowSurfaceY: number | null = null
   ): void {
-    if (!this.alive) return;
+    if (!this.alive && !this.koLaunching) return;
     const teleported = Math.hypot(this.x - this.prevX, this.y - this.prevY) > 120;
     const k = teleported ? 1 : Phaser.Math.Clamp(alpha, 0, 1);
     const rx = this.prevX + (this.x - this.prevX) * k;
@@ -796,9 +956,13 @@ export class Fighter {
     if (this.contactShadow) {
       if (shadowSurfaceY !== null) {
         const dist = Math.max(0, shadowSurfaceY - ry);
-        const shrink = Phaser.Math.Clamp(1 - dist / 260, 0.28, 1);
+        // Pillar 4 — the shadow fades out entirely by 180px above the surface (was
+        // 260px, which left a faint patch under a fighter at jump apex and muddied
+        // the airborne read). Shares the constant with the audit suite.
+        const shrink =
+          dist >= CONTACT_SHADOW_FADE_HEIGHT_PX ? 0 : contactShadowFactor(dist);
         this.contactShadow
-          .setVisible(true)
+          .setVisible(shrink > 0)
           .setPosition(rx, shadowSurfaceY - 2)
           .setScale(
             HD_SCALE * (this.isBoss ? 1.85 : 1.05) * shrink * this.scaleMultiplier,
@@ -811,13 +975,50 @@ export class Fighter {
     }
   }
 
+  /**
+   * Pillar 6 — landing dust colour for the surface this fighter is standing on.
+   *
+   * Resolved from the arena's biome art kit. Cached per arena id because the kit is
+   * immutable for the life of a match and this runs on every landing frame.
+   */
+  private materialDustTint(): number | undefined {
+    if (!this.cachedDustResolved) {
+      this.cachedDustResolved = true;
+      if (this.arenaId) {
+        this.cachedDustTint = cssToHex(biomeKitForArena(this.arenaId).dust.colors[0]);
+      }
+    }
+    return this.cachedDustTint;
+  }
+
   public probeGroundSupport(
     fastQuery?: (
       x: number,
       y: number
-    ) => { hit: boolean; slopeAngle: number; supportVx: number; normalX: number }
+    ) => {
+      hit: boolean;
+      slopeAngle: number;
+      supportVx: number;
+      normalX: number;
+      /** Top face of the contacted solid when it is a one-way catwalk, else null. */
+      oneWayTopY?: number | null;
+      /** Id of the contacted one-way catwalk, else null. */
+      oneWaySurfaceId?: number | null;
+    }
   ): {
     grounded: boolean;
+    /**
+     * Top face of the one-way catwalk this probe contacted, or null.
+     *
+     * Grounding is decided twice in this game — here, and physically by Matter
+     * collision. A one-way deck must be suppressed in both or the fighter falls
+     * through while `isGrounded()` still reads true, so the surface identity has to
+     * travel out with the result for `BattleScene` to run the same pure predicate
+     * that sets the collision mask.
+     */
+    supportOneWayTopY: number | null;
+    /** Id of the contacted one-way catwalk, or null. See `SupportQueryHit`. */
+    supportOneWaySurfaceId: number | null;
     supportVx: number;
     supportVy: number;
     slopeAngle: number;
@@ -830,6 +1031,8 @@ export class Fighter {
         supportVy: 0,
         slopeAngle: 0,
         supportBody: null,
+        supportOneWayTopY: null,
+        supportOneWaySurfaceId: null,
       };
     }
     const bottomY = this.body.bounds.max.y;
@@ -853,6 +1056,8 @@ export class Fighter {
               supportVy: 0,
               slopeAngle: q.slopeAngle,
               supportBody: null,
+              supportOneWayTopY: q.oneWayTopY ?? null,
+              supportOneWaySurfaceId: q.oneWaySurfaceId ?? null,
             };
           }
         }
@@ -863,6 +1068,8 @@ export class Fighter {
         supportVy: 0,
         slopeAngle: 0,
         supportBody: null,
+        supportOneWayTopY: null,
+        supportOneWaySurfaceId: null,
       };
     }
 
@@ -901,12 +1108,23 @@ export class Fighter {
               supportVy: Phaser.Math.Clamp(svy, -22, 22),
               slopeAngle: slope,
               supportBody: other,
+              // No fast box here, so the identity is read off the tag ArenaBuilder
+              // put on the body — same answer as the fast-box path, second route in.
+              supportOneWaySurfaceId:
+                (rawOther as unknown as { oneWaySurfaceId?: number }).oneWaySurfaceId ?? null,
+              supportOneWayTopY:
+                (rawOther as unknown as { oneWaySurfaceId?: number }).oneWaySurfaceId !==
+                undefined
+                  ? rawOther.bounds.min.y
+                  : null,
             };
           }
         }
       }
     }
     return {
+      supportOneWayTopY: null,
+      supportOneWaySurfaceId: null,
       grounded: false,
       supportVx: 0,
       supportVy: 0,
@@ -915,32 +1133,53 @@ export class Fighter {
     };
   }
 
-  public probeWallNormalX(
+  /**
+   * Probe for a wall on either side, reporting both the kick direction and the
+   * **vertical extent of the contacted solid**.
+   *
+   * The height is what makes pillar 7's thin-ledge rejection possible: the fast
+   * support-query path previously returned only a normal, so a 20px floating
+   * ledge's side edge was indistinguishable from a 400px wall and `WALL KICK!`
+   * re-triggered endlessly underneath it.
+   */
+  public probeWallContact(
     fastQuery?: (
       x: number,
       y: number
-    ) => { hit: boolean; slopeAngle: number; supportVx: number; normalX: number }
-  ): number {
-    if (!this.alive || this.isBoss) return 0;
+    ) => {
+      hit: boolean;
+      slopeAngle: number;
+      supportVx: number;
+      normalX: number;
+      boxHeightPx: number;
+    }
+  ): { normalX: number; heightPx: number } {
+    const NONE = { normalX: 0, heightPx: 0 };
+    if (!this.alive || this.isBoss) return NONE;
     const midY = this.y;
     const upperY = this.y - 12;
     const leftNear = this.body.bounds.min.x - 5.5;
     const rightNear = this.body.bounds.max.x + 5.5;
     if (fastQuery) {
-      if (fastQuery(leftNear, midY).hit && fastQuery(leftNear, upperY).hit) {
-        return 1;
+      const lMid = fastQuery(leftNear, midY);
+      const lUp = fastQuery(leftNear, upperY);
+      if (lMid.hit && lUp.hit) {
+        return { normalX: 1, heightPx: Math.max(lMid.boxHeightPx, lUp.boxHeightPx) };
       }
-      if (fastQuery(rightNear, midY).hit && fastQuery(rightNear, upperY).hit) {
-        return -1;
+      const rMid = fastQuery(rightNear, midY);
+      const rUp = fastQuery(rightNear, upperY);
+      if (rMid.hit && rUp.hit) {
+        return { normalX: -1, heightPx: Math.max(rMid.boxHeightPx, rUp.boxHeightPx) };
       }
-      return 0;
+      return NONE;
     }
     const leftFar = this.body.bounds.min.x - 11.5;
     const rightFar = this.body.bounds.max.x + 11.5;
 
-    const hasWallAt = (px: number, py: number): boolean => {
-      if (!Number.isFinite(px) || !Number.isFinite(py)) return false;
+    const wallHeightAt = (px: number, py: number): number => {
+      if (!Number.isFinite(px) || !Number.isFinite(py)) return 0;
       const hits = this.scene.matter.intersectPoint(px, py) as MatterJS.BodyType[];
+      let best = 0;
       for (const h of hits) {
         const root = h.parent ?? h;
         if (
@@ -953,25 +1192,25 @@ export class Fighter {
           const bw = root.bounds.max.x - root.bounds.min.x;
           const bh = root.bounds.max.y - root.bounds.min.y;
           // True vertical wall or thick ledge flank
-          if (bh >= 42 || bw <= bh * 1.5) return true;
+          if (bh >= 42 || bw <= bh * 1.5) best = Math.max(best, bh);
         }
       }
-      return false;
+      return best;
     };
 
-    if (
-      hasWallAt(leftNear, midY) ||
-      hasWallAt(leftNear, upperY) ||
-      hasWallAt(leftFar, midY)
-    )
-      return 1; // wall on left -> kick right (+1)
-    if (
-      hasWallAt(rightNear, midY) ||
-      hasWallAt(rightNear, upperY) ||
-      hasWallAt(rightFar, midY)
-    )
-      return -1; // wall on right -> kick left (-1)
-    return 0;
+    const leftH = Math.max(
+      wallHeightAt(leftNear, midY),
+      wallHeightAt(leftNear, upperY),
+      wallHeightAt(leftFar, midY)
+    );
+    if (leftH > 0) return { normalX: 1, heightPx: leftH }; // wall on left -> kick right
+    const rightH = Math.max(
+      wallHeightAt(rightNear, midY),
+      wallHeightAt(rightNear, upperY),
+      wallHeightAt(rightFar, midY)
+    );
+    if (rightH > 0) return { normalX: -1, heightPx: rightH }; // wall on right -> kick left
+    return NONE;
   }
 
   isGrounded(): boolean {
@@ -987,16 +1226,55 @@ export class Fighter {
       supportQuery?: (
         x: number,
         y: number
-      ) => { hit: boolean; slopeAngle: number; supportVx: number; normalX: number };
+      ) => {
+        hit: boolean;
+        slopeAngle: number;
+        supportVx: number;
+        normalX: number;
+        boxHeightPx: number;
+      };
+      /**
+       * Nearest active threat intersecting this fighter's shield arc, or null.
+       * Provided by `BattleScene`; guard rewards are refused without it, which is
+       * what eliminates phantom `AEGIS ROLL!` popups in empty air.
+       */
+      queryShieldThreat?: (f: Fighter) => ShieldThreat | null;
       onAttack: (f: Fighter) => void;
       onThrowWeapon: (f: Fighter) => void;
       onMeteorLand?: (f: Fighter) => void;
     }
   ): void {
-    if (!this.alive) return;
+    if (!this.alive) {
+      // Pillar 9: a defeated fighter is not deleted on the spot. The body keeps
+      // flying as a ragdoll until it leaves the arena, ricochets twice at speed,
+      // or the phase timer expires — and only THEN does the clean K.O. burst fire.
+      this.updateKoRagdoll(dt);
+      return;
+    }
 
     this.stunMs = Math.max(0, this.stunMs - dt);
     this.hitReactionTimerMs = Math.max(0, this.hitReactionTimerMs - dt);
+
+    // ── Tech input buffer ────────────────────────────────────────────────────
+    // The shield/parry button doubles as the tech button (the conventional
+    // platform-fighter mapping), so no new keybinding is introduced and nothing
+    // can conflict with the existing `S`-is-crouch-only routing.
+    //
+    // Stamped here, unconditionally and *before* the frozen/slip/stun branching
+    // further down, because a tech has to be registerable while the fighter is
+    // still in hitstun: that is the only state in which a wall slam can occur
+    // (`stunMs > 40`), and the shield code path lives in the `else` of that
+    // branch chain, so buffering it there would make teching unreachable.
+    //
+    // Uses the raw press edge, so the buffer still fills when the shield itself is
+    // broken or on cooldown — being guard-broken should not also cost you the
+    // ability to tech the resulting launch.
+    if (input.shieldPressed) this.techInputAgeMs = 0;
+    if (this.techInputAgeMs !== null) {
+      this.techInputAgeMs += dt;
+      // Expire it, so a stale press can never tech a much later slam.
+      if (this.techInputAgeMs > TECH_WINDOW_MS) this.techInputAgeMs = null;
+    }
     this.knockAfterimageTimerMs = Math.max(0, this.knockAfterimageTimerMs - dt);
     this.slipSpinMs = Math.max(0, this.slipSpinMs - dt);
     const wasFrozen = this.frozenMs > 0;
@@ -1022,6 +1300,42 @@ export class Fighter {
     this.weaponReloadDelayMs = Math.max(0, this.weaponReloadDelayMs - dt);
     this.portalCooldownMs = Math.max(0, this.portalCooldownMs - dt);
     this.wallSlamCooldownMs = Math.max(0, this.wallSlamCooldownMs - dt);
+    this.guardBrokenMs = Math.max(0, this.guardBrokenMs - dt);
+    this.meleeSwingMs = Math.max(0, this.meleeSwingMs - dt);
+    this.clashCooldownMs = Math.max(0, this.clashCooldownMs - dt);
+    this.wallKickCooldownMs = Math.max(0, this.wallKickCooldownMs - dt);
+    this.wallKickTimerMs = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      this.wallKickTimerMs + dt
+    );
+
+    this.invulnerableMs = Math.max(0, this.invulnerableMs - dt);
+    this.hazardWindowMs = Math.max(0, this.hazardWindowMs - dt);
+    if (this.hazardWindowMs <= 0) this.hazardHitsInWindow = 0;
+
+    // ── Pillar 10: anti-stunlock accounting ───────────────────────────────────
+    // The served-time budget only accrues while the fighter is genuinely locked,
+    // and decays twice as fast once they are free, so a fighter who escapes is
+    // never permanently weakened by history.
+    if (this.stunMs > 0) {
+      this.hitstunServedMs += dt;
+      this.consecutiveStunTicks += 1;
+    } else {
+      this.hitstunServedMs = Math.max(0, this.hitstunServedMs - dt * 2);
+      if (this.hitstunServedMs <= 0) this.consecutiveStunTicks = 0;
+    }
+    // A fighter who has served the full chain budget without any escape window is
+    // being locked; hand control back (pillar 10's recovery-window guarantee).
+    if (isStunlockCapped(this.hitstunServedMs)) {
+      this.stunMs = Math.min(this.stunMs, 60);
+      this.hitstunServedMs = 0;
+      this.consecutiveStunTicks = 0;
+    }
+    if (this.shieldActive) {
+      this.shieldRaisedMs += dt;
+    } else {
+      this.shieldRaisedMs = 0;
+    }
     this.overdriveMs = Math.max(0, this.overdriveMs - dt);
     this.shieldStartupMs = Math.max(0, this.shieldStartupMs - dt);
     this.shieldRegenDelayMs = Math.max(0, this.shieldRegenDelayMs - dt);
@@ -1032,6 +1346,7 @@ export class Fighter {
       if (this.meleeComboResetMs <= 0) this.meleeComboStep = 0;
     }
     this.lastMoveX = input.moveX;
+    this.fireOrInteractLatch = input.attackPressed || input.throwPressed;
     this.lastMoveY = input.moveY;
 
     this.ghostHoldMs = Math.max(0, this.ghostHoldMs - dt);
@@ -1043,25 +1358,77 @@ export class Fighter {
       this.displayHp = this.hp;
     }
 
-    if (input.jumpPressed) {
-      this.jumpBufferMs = 155;
-    } else {
-      this.jumpBufferMs = Math.max(0, this.jumpBufferMs - dt);
-    }
+    // Pillar 7: 110ms jump buffer (was a hardcoded 155ms). A shorter buffer
+    // keeps the "press just before landing" forgiveness while stopping a stale
+    // press from firing a jump long after the player meant it.
+    this.jumpBufferMs = advanceJumpBuffer(
+      this.jumpBufferMs,
+      input.jumpPressed,
+      dt
+    );
 
     this.waterSplashCooldownMs = Math.max(0, this.waterSplashCooldownMs - dt);
     this.wallDustTimerMs = Math.max(0, this.wallDustTimerMs - dt);
 
     const groundInfo = this.probeGroundSupport(opts.supportQuery);
     const grounded = groundInfo.grounded;
-    this.wallSlideNormalX = !grounded ? this.probeWallNormalX(opts.supportQuery) : 0;
+    const wallContact = !grounded
+      ? this.probeWallContact(opts.supportQuery)
+      : { normalX: 0, heightPx: 0 };
+    this.wallSlideNormalX = wallContact.normalX;
+    this.wallContactHeightPx = wallContact.heightPx;
+    // Something solid directly overhead pins the fighter down, so a wall kick
+    // would just slam them back into the ceiling.
+    this.overheadContact = opts.supportQuery
+      ? opts.supportQuery(this.x, this.y - (this.isBoss ? 96 : 52)).hit
+      : false;
+
+    // ── Pillar 10: wall-pin detection ─────────────────────────────────────────
+    // Solid contact on BOTH opposing sides at the body's centre means the fighter
+    // is being crushed — squeezed into a gap narrower than they are, or pinned
+    // against a wall by a moving platform. There is no escape input for that, so
+    // it must not be allowed to become a free damage loop.
+    let crushedBetweenSurfaces = false;
+    if (opts.supportQuery) {
+      const halfW = (this.body.bounds.max.x - this.body.bounds.min.x) * 0.5;
+      const leftSolid = opts.supportQuery(this.x - halfW - 3, this.y).hit;
+      const rightSolid = opts.supportQuery(this.x + halfW + 3, this.y).hit;
+      crushedBetweenSurfaces = leftSolid && rightSolid;
+    }
+    if (
+      shouldGrantCrushIFrames({
+        crushedBetweenSurfaces,
+        hazardHitsInWindow: this.hazardHitsInWindow,
+        activeIFramesMs: this.invulnerableMs,
+      })
+    ) {
+      this.invulnerableMs = PHYSICS_GUARDRAILS.crushIFramesMs;
+      this.hazardHitsInWindow = 0;
+      this.juice.comicPopup(this.x, this.y - 46, 'PINNED!', '#74f2ff', 17);
+    }
+    this.wallKickEligible = isWallKickEligible({
+      normalX: wallContact.normalX,
+      normalY: 0,
+      wallHeightPx: wallContact.heightPx,
+      fighterHeightPx: this.isBoss ? 136 : this.spec.radius * 2,
+      grounded,
+      overheadContact: this.overheadContact,
+      msSinceWallKick: this.wallKickTimerMs,
+      pressingIntoWall:
+        wallContact.normalX !== 0 &&
+        input.moveX * wallContact.normalX < -0.22,
+    }).eligible;
     if (grounded) {
       const footY = this.y + (this.isBoss ? 58 : 28);
       if (!this.wasGroundedAnim && this.peakFallVy > 5.2) {
         const landIntensity = Math.min(1, (this.peakFallVy - 5.2) / 14);
-        this.rig.triggerSquash(1 + 0.24 * landIntensity, 1 - 0.2 * landIntensity, 155);
-        this.juice.dustPuff(this.x - 14, footY, -1, 0.72 + landIntensity * 0.35);
-        this.juice.dustPuff(this.x + 14, footY, 1, 0.72 + landIntensity * 0.35);
+        // Pillar 6 — squash-and-stretch scaled by impact speed, plus material-matched
+        // dust: the colour comes from the arena's biome kit, so a landing on orbital
+        // titanium throws grey sparks while one on forge basalt throws embers.
+        this.rig.triggerSquash(1 + 0.18 * landIntensity, 1 - 0.18 * landIntensity, 110);
+        const dustTint = this.materialDustTint();
+        this.juice.dustPuff(this.x - 14, footY, -1, 0.72 + landIntensity * 0.35, dustTint);
+        this.juice.dustPuff(this.x + 14, footY, 1, 0.72 + landIntensity * 0.35, dustTint);
       }
       this.peakFallVy = 0;
       if (Math.abs(this.body.velocity.x) > 4.2) {
@@ -1078,12 +1445,15 @@ export class Fighter {
         this.meteorSlamming = false;
         opts.onMeteorLand?.(this);
       }
-      this.coyoteMs = 165;
+      // Pillar 7: 95ms coyote window (was a hardcoded 165ms), which is tight
+      // enough to feel like a genuine "walked off the ledge" save rather than a
+      // free double jump.
+      this.coyoteMs = advanceCoyote(this.coyoteMs, true, dt);
       this.jumpCount = 0;
       this.variableJumpActive = false;
     } else {
       this.peakFallVy = Math.max(this.peakFallVy, this.body.velocity.y);
-      this.coyoteMs = Math.max(0, this.coyoteMs - dt);
+      this.coyoteMs = advanceCoyote(this.coyoteMs, false, dt);
       // Variable Short-Hop: releasing jump key early while ascending trims upward velocity!
       if (
         this.variableJumpActive &&
@@ -1287,7 +1657,8 @@ export class Fighter {
 
       if (wantsShield) {
         if (!this.shieldActive) {
-          this.shieldStartupMs = 190;
+          // Pillar 6: a timed parry is the first 130ms of shield activation.
+          this.shieldStartupMs = PARRY_WINDOW_MS;
           sound.playShieldBlock();
           this.rig.triggerSquash(1.18, 0.82, 115);
         }
@@ -1322,20 +1693,53 @@ export class Fighter {
         );
 
         // Out-of-Shield Spot-Dodge / Shield-Roll bonus invulnerability!
+        //
+        // Pillar 6 fix: this previously fired on shield-drop + dash alone, so
+        // rolling in completely empty air still awarded `AEGIS ROLL!` and bonus
+        // i-frames — the reported phantom trigger. The reward now requires an
+        // active threat actually intersecting the shield arc. The ordinary dash
+        // is untouched; only the *bonus* needs something real to dodge.
         if (justDroppedForDodge && this.dashCooldownMs <= 0) {
-          this.dashInvulnMs = Math.max(this.dashInvulnMs, 285);
-          this.juice.comicPopup(this.x, this.y - 30, 'AEGIS ROLL!', '#74f2ff', 18);
+          const threat = opts.queryShieldThreat?.(this) ?? null;
+          const guard = shouldAwardGuardReward({
+            fighterX: this.x,
+            fighterY: this.y,
+            shieldNormalX: this.aimX,
+            shieldNormalY: this.aimY,
+            threat,
+          });
+          if (guard.award) {
+            this.dashInvulnMs = Math.max(this.dashInvulnMs, 285);
+            this.juice.comicPopup(
+              this.x,
+              this.y - 30,
+              'AEGIS ROLL!',
+              '#74f2ff',
+              18
+            );
+          }
         }
 
         // Surface-relative horizontal acceleration + slope gravity + airborne momentum conservation!
         const dtStep = Math.min(3, Math.max(0.2, dt / 16.667));
         const syrupMult = this.syrupSlowMs > 0 ? 0.68 : 1.0;
+        // ── Pillar 7: material-dependent ground friction ──────────────────────
+        // Ice was the only surface with any traction model, and it was a single
+        // hardcoded pair of literals. `surfaceFrictionFor` now supplies a real
+        // Coulomb-ish coefficient plus a matching acceleration multiplier, so a
+        // frozen sheet both slides further AND accelerates more sluggishly,
+        // while the default deck keeps its exact authored feel (accelMult 1.0).
+        // `rubber` and `grate` are resolved here too and are ready for any arena
+        // that reports them; today's `SurfaceHazardKind` only distinguishes ice.
+        const surfaceMat: SurfaceMaterial = this.onIceSurface ? 'ice' : 'deck';
+        const surfaceFric = surfaceFrictionFor(surfaceMat);
         const moveMax =
           (this.isBoss ? 6.2 : this.spec.speed) *
           (this.isMinion ? 0.85 : 1) *
           rageSpeedMult *
           syrupMult *
-          (this.inWater ? 0.72 : 1.0);
+          (this.inWater ? 0.72 : 1.0) *
+          (grounded ? surfaceFric.accelMult : 1.0);
         const surfVx = grounded ? groundInfo.supportVx : 0;
         const slopePush = grounded
           ? Math.sin(groundInfo.slopeAngle) * 0.54 * dtStep
@@ -1371,12 +1775,38 @@ export class Fighter {
         } else if (grounded) {
           // Brake relative to the moving/rocking platform surface (or SKATE if standing on Frozen Ice Sheet!)
           const relVx = curVx - surfVx;
-          const brakeDecay = this.onIceSurface ? 0.985 : 0.8;
+          // Per-tick velocity retention derived from the friction coefficient:
+          // the deck's mu 0.85 reproduces the authored 0.80 retention exactly,
+          // and ice's mu 0.16 lands at ~0.96 (a long, readable slide).
+          const brakeDecay = Phaser.Math.Clamp(
+            1 - surfaceFric.mu * 0.235,
+            0.5,
+            0.99
+          );
           const nextVx = surfVx + relVx * brakeDecay + slopePush;
           this.scene.matter.body.setVelocity(this.body, {
             x: nextVx,
             y: this.body.velocity.y,
           });
+
+          // Skid sparks when braking hard across a low-grip surface.
+          this.skidSparkCooldownMs = Math.max(0, this.skidSparkCooldownMs - dt);
+          if (
+            this.skidSparkCooldownMs <= 0 &&
+            shouldEmitSkidSparks(
+              surfaceFric,
+              stepToPxPerSec(Math.abs(relVx)),
+              true
+            )
+          ) {
+            this.skidSparkCooldownMs = 90;
+            this.juice.impactBurst(
+              this.x - Math.sign(relVx) * 12,
+              this.y + 20,
+              surfaceMat === 'ice' ? 0x74f2ff : 0xffd32a,
+              4
+            );
+          }
         }
 
         // Tactile Wall-Slide Friction when pressing against a vertical wall while falling!
@@ -1448,10 +1878,12 @@ export class Fighter {
           // Snappy Ground Jump + Reliable Air Double-Jump + Wall-Kick + Water Thrash!
           // ZERO stamina lockout on jumps so jumping & double-jumping NEVER fail mid-fight!
           const maxJumps = this.loadout.shape === 'shuriken_body' ? 3 : 2;
+          // Pillar 7: gated on the strict geometric test, not merely on "a solid
+          // was touching my side". Thin floating ledges and one-way shelves are
+          // rejected by height, grounded and overhead-pinned states are rejected,
+          // and the 180ms per-wall cooldown stops endless re-triggering.
           const canWallJump =
-            !grounded &&
-            this.coyoteMs <= 0 &&
-            this.wallSlideNormalX !== 0;
+            !grounded && this.coyoteMs <= 0 && this.wallKickEligible;
           const canWaterThrash = !grounded && this.inWater;
           const allowAir = input.airJumpAllowed !== false;
           const canJump =
@@ -1469,10 +1901,18 @@ export class Fighter {
             if (canWallJump) {
               this.stamina = Math.max(0, this.stamina - 4);
               const jf = (this.isBoss ? 15.8 : this.spec.jumpForce) * 0.98;
-              const kickX = this.wallSlideNormalX * 12.2;
+              // Authentic diagonal vault: cleanly outward AND upward, rather than
+              // the near-horizontal nudge that left fighters stuck against the
+              // ledge. The fighter's own per-class jump force is kept as a floor
+              // so HEAVY shapes don't lose wall-kick height.
+              const kick = computeWallKickImpulse(this.wallSlideNormalX);
+              const kickX = pxPerSecToStep(kick.vx);
+              const kickY = -Math.max(jf, pxPerSecToStep(Math.abs(kick.vy)));
+              this.wallKickTimerMs = 0;
+              this.wallKickCooldownMs = WALL_KICK_COOLDOWN_MS;
               this.scene.matter.body.setVelocity(this.body, {
                 x: kickX,
-                y: -jf,
+                y: kickY,
               });
               this.scene.matter.body.setAngularVelocity(
                 this.body,
@@ -1638,7 +2078,11 @@ export class Fighter {
                   this.weaponId === 'saber' ||
                   this.weaponId === 'katana' ||
                   this.weaponId === 'mage_staff'))) &&
-            this.attackCooldownMs <= 0
+            this.attackCooldownMs <= 0 &&
+            // Perfectly parried attackers are guard-broken: `canAttack = false`
+            // for the stagger duration, so the defender reliably wins the frame
+            // advantage instead of being counter-hit 0.7s later.
+            this.guardBrokenMs <= 0
           ) {
             this.rig.setExpression('fierce');
             opts.onAttack(this);
@@ -1820,6 +2264,16 @@ export class Fighter {
     sourceIconKey?: string;
   }): boolean {
     if (!this.alive || this.dashInvulnMs > 0) return false;
+    // Pillar 10: pin i-frames. Bypasses nothing else — a normal clean hit still
+    // lands the moment the window expires.
+    if (this.invulnerableMs > 0) return false;
+    // Hazards and blasts arrive with `bypassShield`; three of them inside one
+    // window means the fighter is pinned inside something they cannot leave.
+    if (opts.bypassShield) {
+      if (this.hazardWindowMs <= 0) this.hazardHitsInWindow = 0;
+      this.hazardHitsInWindow += 1;
+      this.hazardWindowMs = 900;
+    }
 
     if (this.shieldActive && !opts.bypassShield) {
       // Frame-1 190ms Perfect Parry guards 360°; sustained Directional Aegis guards front ~210° arc!
@@ -1857,6 +2311,10 @@ export class Fighter {
             this.juice.comicPopup(this.x, this.y - 62, '+14 HOLY MEND!', '#2ed573', 20);
           }
           sound.playUnlock();
+          // Pillar 2 — PERFECT PARRY!!: +0.30 trauma plus a tiny 1.04x zoom-punch,
+          // so a read-and-punish moment physically snaps the frame without coming
+          // anywhere near the 0.75 of a K.O. launch.
+          this.juice.trauma(TRAUMA_PERFECT_PARRY, { zoomPunch: true });
           this.juice.parryGlareFlash(this.x, this.y, 0xffd32a);
           this.juice.impactBurst(this.x, this.y, 0xffd32a, 12);
           this.juice.comicPopup(
@@ -1871,12 +2329,52 @@ export class Fighter {
             opts.attacker.alive &&
             Math.hypot(opts.attacker.x - this.x, opts.attacker.y - this.y) < 145
           ) {
-            opts.attacker.stunMs = Math.max(opts.attacker.stunMs, 560);
-            this.scene.matter.body.setVelocity(opts.attacker.body, {
-              x: Phaser.Math.Clamp(-opts.knockX * 0.85, -30, 30),
-              y: -10,
+            // Pillar 6: strong outward impulse (420-560 px/s away from the
+            // defender) plus a 0.60s guard-broken stagger. The old fixed 560ms
+            // stun with a knock-derived pushback let the attacker recover and
+            // land a counter-hit, which is the reported bug.
+            const counter = resolveParryMelee({
+              defenderX: this.x,
+              defenderY: this.y,
+              attackerX: opts.attacker.x,
+              attackerY: opts.attacker.y,
+              attackMomentum:
+                opts.attacker.spec.mass *
+                stepToPxPerSec(
+                  Math.hypot(
+                    opts.attacker.body.velocity.x,
+                    opts.attacker.body.velocity.y
+                  )
+                ),
             });
+            opts.attacker.stunMs = Math.max(
+              opts.attacker.stunMs,
+              counter.staggerMs
+            );
+            opts.attacker.guardBrokenMs = Math.max(
+              opts.attacker.guardBrokenMs,
+              GUARD_BREAK_STAGGER_MS
+            );
+            this.scene.matter.body.setVelocity(opts.attacker.body, {
+              x: Phaser.Math.Clamp(
+                pxPerSecToStep(counter.dirX * counter.pushbackPxS),
+                -32,
+                32
+              ),
+              y: Phaser.Math.Clamp(
+                pxPerSecToStep(counter.dirY * counter.pushbackPxS) - 4,
+                -32,
+                32
+              ),
+            });
+            this.scene.matter.body.setAngularVelocity(opts.attacker.body, 0);
           }
+          // Crisp 75ms parry hitstop on the two combatants only.
+          this.onImpactFreeze?.(
+            this,
+            opts.attacker ?? null,
+            PARRY_HITSTOP_MS
+          );
           return false;
         }
 
@@ -1886,6 +2384,32 @@ export class Fighter {
           8,
           opts.damage * 0.65 * breakerMult * aegisArmor
         );
+
+        // ── Pillar 6: a shield is not an immovable brick wall ──────────────────
+        // The block used to slam the defender to `knockX * 0.24 / knockY * 0.16`,
+        // a fixed push-through that ignored both the shield's facing and the
+        // incoming angle. `resolveShieldBlock` resolves the contact properly: the
+        // defender slides *along* the shield face at 0.45x the tangential impulse
+        // (braced to 0.55x of that when grounded) and only the normal component
+        // is absorbed, so a glancing blow skids sideways instead of stopping dead.
+        const impulseXPxS = stepToPxPerSec(opts.knockX);
+        const impulseYPxS = stepToPxPerSec(opts.knockY);
+        const impulseMag = Math.hypot(impulseXPxS, impulseYPxS);
+        const block = resolveShieldBlock({
+          impulseX: impulseXPxS,
+          impulseY: impulseYPxS,
+          shieldNormalX: this.aimX,
+          shieldNormalY: this.aimY,
+          shieldEnergy: this.shieldHp,
+          // Calibrated so `energySpent` reproduces the authored damage-based
+          // shield loss exactly: the physical slide is added without rebalancing
+          // how long a guard lasts.
+          energyCostPerImpulse:
+            impulseMag > 1e-6
+              ? shieldLoss / impulseMag
+              : SHIELD_ENERGY_PER_IMPULSE,
+          grounded: this.isGrounded(),
+        });
         this.shieldHp = Math.max(0, this.shieldHp - shieldLoss);
         this.shieldRegenDelayMs = 780;
         sound.playShieldBlock();
@@ -1902,11 +2426,20 @@ export class Fighter {
           breakerMult >= 2.0 ? '#ffbe0b' : '#00f5d4',
           20
         );
+        // Tangential slide plus a heavily damped normal push.
         this.scene.matter.body.setVelocity(this.body, {
-          x: opts.knockX * 0.24,
-          y: opts.knockY * 0.16,
+          x: Phaser.Math.Clamp(
+            pxPerSecToStep(block.slideX) + opts.knockX * 0.1,
+            -32,
+            32
+          ),
+          y: Phaser.Math.Clamp(
+            pxPerSecToStep(block.slideY) + opts.knockY * 0.08,
+            -32,
+            32
+          ),
         });
-        if (this.shieldHp <= 0) {
+        if (block.brokeShield || this.shieldHp <= 0) {
           this.triggerGuardBreak();
         }
         return false;
@@ -1950,12 +2483,19 @@ export class Fighter {
     this.addOverdrive(finalDamage * 0.65);
     this.ghostHoldMs = 260;
     this.hp = Math.max(0, this.hp - finalDamage);
+    // Pillar 10: cap the CHAIN, not the fighter. Once 900ms of hitstun has been
+    // served back-to-back the remaining ask truncates to 0, so no combination of
+    // attacks — including the drill's rapid grind ticks — can hold a player down
+    // indefinitely.
     this.stunMs = Math.max(
       this.stunMs,
-      Phaser.Math.Clamp(
-        tuning.hitStunBaseMs + finalDamage * tuning.hitStunPerDamageMs,
-        155,
-        tuning.hitStunMaxMs
+      resolveConsecutiveHitstun(
+        Phaser.Math.Clamp(
+          tuning.hitStunBaseMs + finalDamage * tuning.hitStunPerDamageMs,
+          155,
+          tuning.hitStunMaxMs
+        ),
+        this.hitstunServedMs
       )
     );
     this.hitReactionTimerMs = Math.max(
@@ -1979,7 +2519,8 @@ export class Fighter {
         : 1.0;
     const extraMult =
       overdriveMult * cryoSlapMult * armorMult * skyAssassinMult;
-    const effectiveMass = this.isBoss ? 10.0 : this.spec.mass;
+    // Boss damage mass on the recalibrated scale (was 10.0 on the old scale).
+    const effectiveMass = this.isBoss ? 3.09 : this.spec.mass;
     const hpRatioAfterHit = Phaser.Math.Clamp(this.hp / this.maxHp, 0, 1);
 
     if (this.frozenMs > 0 && finalDamage >= 26) {
@@ -1988,32 +2529,50 @@ export class Fighter {
       this.juice.impactBurst(this.x, this.y, 0x74f2ff, 12);
     }
 
-    const kb = computeGroundedKnockback(
+    // Balanced weight-scaled launch impulse:
+    //   (base + base * scaling * missingHp) / (targetMass * 0.65 + 0.35)
+    // so HEAVY fighters shrug off light jabs without becoming un-launchable at
+    // low HP, and light SPEED/BOUNCE fighters get knocked away cleanly.
+    //
+    // The soft-knee compression is applied to the RAW weapon magnitude exactly as
+    // the previous solver did — it is one of the "capped safely" stability clamps
+    // that stops an extreme authored knockback from crossing the arena in one hit.
+    const rawDirMag = Math.hypot(opts.knockX, opts.knockY);
+    const kneedMag = rawDirMag > 26 ? 26 + (rawDirMag - 26) * 0.58 : rawDirMag;
+    const kneeRatio = rawDirMag > 0.001 ? kneedMag / rawDirMag : 1;
+    const kbSolved = computeWeightScaledKnockback({
+      weaponBaseKnockback: rawDirMag * kneeRatio,
+      weaponKnockbackScaling:
+        rawDirMag * kneeRatio * tuning.damageKnockbackScaling,
+      missingHpRatio: Phaser.Math.Clamp(1 - hpRatioAfterHit, 0, 1),
+      targetMass: effectiveMass,
+      extraMultiplier: extraMult,
+    });
+    const launchVec = knockbackVector(
+      kbSolved.magnitude * tuning.knockbackGlobalScale,
       opts.knockX,
-      opts.knockY,
-      effectiveMass,
-      hpRatioAfterHit,
-      extraMult
+      opts.knockY
     );
-    let rawVx = kb.vx;
-    let rawVy = kb.vy;
+    let rawVx = launchVec.x;
+    let rawVy = launchVec.y;
 
-    // True Survival Directional Influence (DI) — up to ±16° perpendicular trajectory bend!
+    // Survival Directional Influence (DI): up to ±18° of perpendicular trajectory
+    // bend, with authority fading across 420–660 px/s so DI rewards skilled
+    // survival and upper-corner escape without overriding a massive smash hit.
+    // The launch vector is in Matter step units; DI reasons in px/s.
     const rawMag = Math.hypot(rawVx, rawVy);
     const diLen = Math.hypot(this.lastMoveX, this.lastMoveY);
-    if (rawMag > 7.5 && diLen > 0.35 && Number.isFinite(rawMag)) {
-      const baseAng = Math.atan2(rawVy, rawVx);
-      const nx = rawVx / rawMag;
-      const ny = rawVy / rawMag;
-      const ix = this.lastMoveX / diLen;
-      const iy = this.lastMoveY / diLen;
-      const cross = nx * iy - ny * ix;
-      if (Math.abs(cross) > 0.22) {
-        const maxDiRad = 0.28;
-        const finalAng = baseAng + cross * maxDiRad;
-        rawVx = Math.cos(finalAng) * rawMag;
-        rawVy = Math.sin(finalAng) * rawMag;
-        this.juice.diStreak(this.x, this.y, finalAng);
+    if (rawMag > 1.5 && diLen > 0.35 && Number.isFinite(rawMag)) {
+      const di = applyDirectionalInfluence(
+        stepToPxPerSec(rawVx),
+        stepToPxPerSec(rawVy),
+        this.lastMoveX / diLen,
+        this.lastMoveY / diLen
+      );
+      if (Math.abs(di.appliedDegrees) > 0.5) {
+        rawVx = pxPerSecToStep(di.x);
+        rawVy = pxPerSecToStep(di.y);
+        this.juice.diStreak(this.x, this.y, Math.atan2(di.y, di.x));
       }
     }
 
@@ -2041,7 +2600,10 @@ export class Fighter {
       const rx = opts.hitPointX - this.x;
       const ry = opts.hitPointY - this.y;
       const crossRJ = (rx * rawVy - ry * rawVx) / (this.isBoss ? 220 : 95);
-      computedTorque = crossRJ * (3.6 / effectiveMass);
+      // Reference mass comes from tuning (was a hard-coded 3.6 on the old mass
+      // scale). Because both the reference and `effectiveMass` were rescaled by
+      // the same 0.309 factor, the resulting spin is unchanged.
+      computedTorque = crossRJ * (tuning.referenceMass / effectiveMass);
     }
     const maxSpin = tuning.maxSpinRadPerStep;
     const rawSpin =
@@ -2053,6 +2615,30 @@ export class Fighter {
       Number.isFinite(rawSpin)
         ? Phaser.Math.Clamp(rawSpin, -maxSpin, maxSpin)
         : 0.12
+    );
+
+    // Hitstun also scales with launch magnitude, not only damage, so a heavy
+    // launch always commits even when the damage number is small (body checks,
+    // slams). Still capped by the shipped `hitStunMaxMs` so no hit can produce an
+    // unbreakable zero-counterplay stunlock.
+    const launchHitstunMs = computeHitstunMs(
+      stepToPxPerSec(Math.hypot(rawVx, rawVy))
+    );
+    this.stunMs = Math.max(
+      this.stunMs,
+      resolveConsecutiveHitstun(
+        Math.min(launchHitstunMs, tuning.hitStunMaxMs),
+        this.hitstunServedMs
+      )
+    );
+
+    // Real hitstop: freeze frames proportional to impact energy (damage + impulse),
+    // clamped to 25–95ms. The battle scene freezes only these two combatants; the
+    // camera, hazards, projectiles and everyone else keep simulating.
+    this.onImpactFreeze?.(
+      this,
+      opts.attacker ?? null,
+      computeHitstopMs(finalDamage, stepToPxPerSec(Math.hypot(rawVx, rawVy)))
     );
 
     this.rig.triggerHitFlash();
@@ -2142,12 +2728,12 @@ export class Fighter {
           .setDepth(52);
       }
       this.scene.tweens.killTweensOf(this.hurtFloatTxt);
-      const shortCause =
-        resolvedSourceLabel.length > 14
-          ? resolvedSourceLabel.slice(0, 13).trim()
-          : resolvedSourceLabel;
+      // Crisp world popup: a bare value (`-9`) or value + short combat verb
+      // (`-22 RAMMED!`, `-10 DRILLED!`). Weapon names are never truncated into
+      // this pill — that used to render `-9 • JUMBO SWIRL L`. Full attribution
+      // lives in the HUD `LAST HIT` log, which is fed by `onDamageTaken` below.
       this.hurtFloatTxt
-        .setText(`-${roundedDmg} • ${shortCause}`)
+        .setText(formatDamagePopup(roundedDmg, opts.comicWord))
         .setPosition(this.x, this.y - 68)
         .setAlpha(1)
         .setScale(1.08);
@@ -2183,7 +2769,7 @@ export class Fighter {
         this.juice.comicPopup(
           this.x,
           this.y - 38,
-          `-${roundedDmg} ${opts.comicWord}`,
+          formatDamagePopup(roundedDmg, opts.comicWord),
           finalDamage >= 34 ? '#ff4757' : '#ffd32a',
           finalDamage >= 34 ? 25 : 19
         );
@@ -2199,6 +2785,150 @@ export class Fighter {
     );
 
     return this.hp <= 0;
+  }
+
+  /** True while the `KO_LAUNCHING` ragdoll phase is in flight. */
+  public get koLaunching(): boolean {
+    return this.koLaunch.phase === 'launching';
+  }
+
+  /**
+   * Pillar 9: begin a real `LAUNCHED!! K.O.!!` trajectory.
+   *
+   * The lethal blow's own momentum is preserved and, when it was too weak to read
+   * as a launch, boosted to the 680 px/s floor with a -0.35 upward bias so the
+   * body arcs off instead of crumpling. The ragdoll spins at 14 rad/s (sign
+   * alternating by slot, so two KOs never look identical) and flies for 650-1100ms
+   * scaled by launch speed.
+   */
+  public startKoLaunch(launch: KoLaunch, reasonWord: string): void {
+    if (!this.alive) return;
+    this.alive = false;
+    this.hp = 0;
+    this.koReasonWord = reasonWord;
+    this.koLaunch = beginKoLaunch(launch);
+    this.koPrevVx = this.body.velocity.x;
+    this.koPrevVy = this.body.velocity.y;
+
+    this.scene.matter.body.setVelocity(this.body, {
+      x: Phaser.Math.Clamp(pxPerSecToStep(launch.vx), -32, 32),
+      y: Phaser.Math.Clamp(pxPerSecToStep(launch.vy), -32, 32),
+    });
+    this.scene.matter.body.setAngularVelocity(
+      this.body,
+      pxPerSecToStep(launch.omega)
+    );
+    // Friction retention 1.0: the body skids and ricochets instead of sticking.
+    if (launch.frictionRetention !== 1) {
+      this.body.friction *= launch.frictionRetention;
+    }
+
+    // The flying body is no longer a combatant: no HUD, no guard, no reactions.
+    this.shieldActive = false;
+    this.stunMs = 0;
+    this.frozenMs = 0;
+    this.slipSpinMs = 0;
+    this.hudRoot.setVisible(false);
+    this.heroBeacon?.setVisible(false);
+    this.hurtArc?.setVisible(false);
+    this.rimHalo?.setVisible(false);
+    this.contactShadow?.setVisible(false);
+    this.hurtFloatTxt?.setVisible(false);
+
+    // Held-back callout, so the words match what the body is actually doing.
+    this.juice.comicPopup(
+      this.x,
+      this.y - 24,
+      launch.boostedToMinimum ? 'LAUNCHED!!' : 'K.O. LAUNCH!!',
+      '#ff4757',
+      this.isBoss ? 46 : 34
+    );
+    sound.playKoSlowMo();
+  }
+
+  /**
+   * Advance the ragdoll: count high-energy ricochets, keep the sprite glued to the
+   * tumbling body, and resolve the launch.
+   */
+  public updateKoRagdoll(dt: number): void {
+    if (!this.koLaunching) return;
+
+    // ── Ricochet counting ─────────────────────────────────────────────────────
+    // Matter resolves the bounce itself; a sign flip on an axis means a contact
+    // was just resolved on that axis, so that axis carries the impact normal and
+    // the pre-flip speed on it is the normal speed. Only impacts above
+    // KO_BOUNCE_ENERGY_PX_S (330) count, so scraping a ledge can't shortcut the
+    // dramatic exit.
+    const cvx = this.body.velocity.x;
+    const cvy = this.body.velocity.y;
+    if (this.koPrevVx * cvx < 0 && Math.abs(this.koPrevVx) > 0.4) {
+      const before = this.koLaunch.bounces;
+      this.koLaunch = registerKoBounce(this.koLaunch, {
+        normalSpeedPxS: stepToPxPerSec(Math.abs(this.koPrevVx)),
+      });
+      if (this.koLaunch.bounces > before) {
+        this.juice.impactBurst(this.x, this.y, 0xff6b81, 8);
+        sound.playBonk();
+      }
+    } else if (this.koPrevVy * cvy < 0 && Math.abs(this.koPrevVy) > 0.4) {
+      const before = this.koLaunch.bounces;
+      this.koLaunch = registerKoBounce(this.koLaunch, {
+        normalSpeedPxS: stepToPxPerSec(Math.abs(this.koPrevVy)),
+      });
+      if (this.koLaunch.bounces > before) {
+        this.juice.impactBurst(this.x, this.y, 0xff6b81, 8);
+        sound.playBonk();
+      }
+    }
+    this.koPrevVx = cvx;
+    this.koPrevVy = cvy;
+
+    // ── Resolve the phase ─────────────────────────────────────────────────────
+    const res = resolveKoFinish(this.koLaunch, dt);
+    this.koLaunch = res.state;
+    if (res.finish.finish) {
+      this.finishKoLaunch(res.finish.reason);
+      return;
+    }
+
+    // ── Keep the rig glued to the tumbling body ───────────────────────────────
+    this.rig.update(
+      dt,
+      this.x,
+      this.y,
+      this.body.angle,
+      this.aimX,
+      this.aimY,
+      0,
+      false,
+      0,
+      (this.isMinion ? 0.78 : 1) * this.scaleMultiplier,
+      false,
+      false,
+      false,
+      false,
+      this.isHuman
+    );
+  }
+
+  /** The launch resolved: now — and only now — the clean K.O. burst fires. */
+  private finishKoLaunch(reason: KoFinish['reason']): void {
+    if (reason === 'blast-zone') {
+      // Flew clean out of the arena, so the dramatic exit gets the big burst.
+      this.juice.impactBurst(this.x, this.y, 0xffd32a, 22);
+      this.juice.spawnShockwaveRing({
+        x: this.x,
+        y: this.y,
+        tint: 0xffd32a,
+        startScale: 0.4,
+        endScale: 3.1,
+        durationMs: 420,
+      });
+      sound.playExplosion();
+    }
+    this.eliminate(
+      reason === 'blast-zone' ? 'BLASTED OUT!!' : this.koReasonWord
+    );
   }
 
   eliminate(reasonWord = 'KO!!'): void {
