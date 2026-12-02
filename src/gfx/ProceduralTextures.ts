@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
-import { COLORS, EYES, HANDS, HATS } from '../data/catalog';
+import { COLORS, EYES, HANDS, HATS, getHatSpec } from '../data/catalog';
+import { applyHatShading, withAlpha } from './HatShading';
 import { generateProceduralStageCutouts } from './ProceduralStageCutouts';
 import {
   drawHyperStylizedEyes,
@@ -9,11 +10,25 @@ import {
   generateHyperStylizedAuraMotes,
 } from './HyperStylizedCosmetics';
 import {
+  HAT_CANVAS_H,
+  HAT_CANVAS_W,
   drawShapeCrestEmblem,
   drawShapeMatchedSeatCollar,
   getShapeCrownGeometry,
   traceShapeContourSpan,
 } from './HatGeometryEngine';
+import {
+  FALLBACK_INK_BOX,
+  GLASS_BUST_ALPHA,
+  HAT_CARD_H,
+  HAT_CARD_W,
+  HERO_ART_RECT,
+  INK_ALPHA_THRESHOLD,
+  RIM_CONTRAST_PX,
+  SPECULAR_BEVEL_PX,
+  computeHeroFraming,
+  measureInkBox,
+} from './HatCardFraming';
 import { generateAllMultiLayerAuraAssets } from './HyperStylizedAuras';
 import {
   EyeExpression,
@@ -2162,7 +2177,9 @@ export function getHandTexture(scene: Phaser.Scene, style: HandStyleId): string 
   return key;
 }
 
-export const HAT_ORIGIN_Y = 40 / 56;
+// Derived from the shared hat-canvas contract rather than restated, so the sprite
+// origin and the crown contact line the art is drawn against cannot drift apart.
+export { HAT_ORIGIN_Y } from './HatGeometryEngine';
 
 /**
  * Draw a baked hat's art into an 84x56 logical hat canvas.
@@ -2210,122 +2227,127 @@ export function drawBakedHatArt(
 
   if (hat === 'crown') {
     drawCrownShadow(22, 3.8);
-    // Crimson royal velvet inner cap dome
+    // ---- IMPERIAL SOVEREIGN -------------------------------------------------
+    // Crimson velvet dome, five gold spires each capped with an orb finial, and an
+    // ermine brow band. The old crown was five flat triangles over a plain band, which
+    // read as a paper prop; orb finials and the ermine spots are what make it read as
+    // regalia rather than as a headband with spikes.
     const vg = ctx.createRadialGradient(cx - 4, baseY - 14, 2, cx, baseY - 8, 20);
     vg.addColorStop(0, '#ef4444');
-    vg.addColorStop(0.65, '#b91c1c');
+    vg.addColorStop(0.55, '#b91c1c');
     vg.addColorStop(1, '#7f1d1d');
     ctx.fillStyle = vg;
     ctx.beginPath();
-    ctx.ellipse(cx, baseY - 5, 18.5, 13, 0, Math.PI, Math.PI * 2);
+    ctx.moveTo(cx - 17, baseY - 4);
+    ctx.quadraticCurveTo(cx - 15, baseY - 21, cx, baseY - 22);
+    ctx.quadraticCurveTo(cx + 15, baseY - 21, cx + 17, baseY - 4);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Forged 24K royal gold 5-spire crown body
-    const cg = ctx.createLinearGradient(cx - 22, baseY - 28, cx + 22, baseY + 2);
-    cg.addColorStop(0, '#fef9c3');
-    cg.addColorStop(0.32, '#facc15');
-    cg.addColorStop(0.7, '#d97706');
-    cg.addColorStop(1, '#92400e');
-    ctx.fillStyle = cg;
-    ctx.beginPath();
-    ctx.moveTo(cx - 21, baseY);
-    ctx.lineTo(cx - 24, baseY - 20);
-    ctx.lineTo(cx - 14, baseY - 11);
-    ctx.lineTo(cx - 8, baseY - 24);
-    ctx.lineTo(cx, baseY - 12);
-    ctx.lineTo(cx, baseY - 29);
-    ctx.lineTo(cx, baseY - 12);
-    ctx.lineTo(cx + 8, baseY - 24);
-    ctx.lineTo(cx + 14, baseY - 11);
-    ctx.lineTo(cx + 24, baseY - 20);
-    ctx.lineTo(cx + 21, baseY);
-    ctx.quadraticCurveTo(cx, baseY + 3.5, cx - 21, baseY);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Center tall sovereign spire
-    ctx.beginPath();
-    ctx.moveTo(cx - 5.5, baseY - 12);
-    ctx.lineTo(cx, baseY - 29);
-    ctx.lineTo(cx + 5.5, baseY - 12);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Fitted ermine-trimmed curved crown headband hugging the brow (y = 37..43.5)
-    const ermine = ctx.createLinearGradient(0, baseY - 3, 0, baseY + 4);
-    ermine.addColorStop(0, '#ffffff');
-    ermine.addColorStop(1, '#cbd5e1');
-    ctx.fillStyle = ermine;
-    ctx.beginPath();
-    ctx.moveTo(cx - 22.5, baseY - 2.5);
-    ctx.quadraticCurveTo(cx, baseY - 5, cx + 22.5, baseY - 2.5);
-    ctx.lineTo(cx + 22, baseY + 3.2);
-    ctx.quadraticCurveTo(cx, baseY + 0.8, cx - 22, baseY + 3.2);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Spire pearls + faceted ruby/emerald/sapphire gems
-    for (const [px, py] of [
-      [cx - 24, baseY - 21.5],
-      [cx - 8, baseY - 25.5],
-      [cx, baseY - 30.5],
-      [cx + 8, baseY - 25.5],
-      [cx + 24, baseY - 21.5],
-    ]) {
-      ctx.fillStyle = '#fffbeb';
+    // Five spires, tallest at centre, each an inked tapered blade.
+    const spires: { dx: number; h: number; w: number }[] = [
+      { dx: -16, h: 15, w: 4.4 },
+      { dx: -8, h: 21, w: 4.8 },
+      { dx: 0, h: 26, w: 5.2 },
+      { dx: 8, h: 21, w: 4.8 },
+      { dx: 16, h: 15, w: 4.4 },
+    ];
+    for (const sp of spires) {
+      const sg = ctx.createLinearGradient(cx + sp.dx - sp.w, 0, cx + sp.dx + sp.w, 0);
+      sg.addColorStop(0, '#fde68a');
+      sg.addColorStop(0.45, '#f59e0b');
+      sg.addColorStop(1, '#92400e');
+      ctx.fillStyle = sg;
       ctx.beginPath();
-      ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+      ctx.moveTo(cx + sp.dx - sp.w, baseY - 6);
+      ctx.quadraticCurveTo(cx + sp.dx - sp.w * 0.55, baseY - 6 - sp.h * 0.7, cx + sp.dx, baseY - 6 - sp.h);
+      ctx.quadraticCurveTo(cx + sp.dx + sp.w * 0.55, baseY - 6 - sp.h * 0.7, cx + sp.dx + sp.w, baseY - 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Orb finial capping the spire: a lit sphere, not a flat dot.
+      const oy = baseY - 7 - sp.h;
+      const og = ctx.createRadialGradient(cx + sp.dx - 1, oy - 1, 0.4, cx + sp.dx, oy, 3.1);
+      og.addColorStop(0, '#fffbeb');
+      og.addColorStop(0.5, '#fbbf24');
+      og.addColorStop(1, '#92400e');
+      ctx.fillStyle = og;
+      ctx.beginPath();
+      ctx.arc(cx + sp.dx, oy, 2.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
-    for (const [gx, gy, col, r] of [
-      [cx, baseY - 9.5, '#ef4444', 3.1],
-      [cx - 12, baseY - 7.5, '#10b981', 2.3],
-      [cx + 12, baseY - 7.5, '#3b82f6', 2.3],
-    ] as const) {
-      ctx.fillStyle = col;
+
+    // Ermine brow band: ivory field with the black teardrop spots that define ermine.
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(cx - 21, baseY - 5);
+    ctx.quadraticCurveTo(cx, baseY - 9, cx + 21, baseY - 5);
+    ctx.lineTo(cx + 20, baseY + 3);
+    ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 20, baseY + 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#0f172a';
+    for (let i = -2; i <= 2; i++) {
+      const sx = cx + i * 8.4;
       ctx.beginPath();
-      ctx.arc(gx, gy, r, 0, Math.PI * 2);
+      ctx.moveTo(sx, baseY - 3.4);
+      ctx.quadraticCurveTo(sx + 1.5, baseY - 1.4, sx, baseY + 0.6);
+      ctx.quadraticCurveTo(sx - 1.5, baseY - 1.4, sx, baseY - 3.4);
+      ctx.closePath();
       ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
     }
+
+    // Centre imperial sapphire in a gold bezel.
+    const bg = ctx.createRadialGradient(cx - 1, baseY - 4, 0.5, cx, baseY - 2.5, 4.4);
+    bg.addColorStop(0, '#bfdbfe');
+    bg.addColorStop(0.5, '#2563eb');
+    bg.addColorStop(1, '#1e3a8a');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(cx, baseY - 2.5, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 2.8;
+
     drawShapeCrestEmblem(ctx, shape, cx, baseY - 9.5, 3.0, '#fef08a', INK);
-  ctx.restore();
-    drawShapeMatchedSeatCollar(ctx, cx, baseY, 24, geom, '#d97706', INK);
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 21, geom, '#f59e0b', INK);
   } else if (hat === 'headband') {
-    // Flowing twin-tailed crimson hachimaki headband wrapping snugly around the forehead (y = 35..45)!
+    drawCrownShadow(25, 3.4);
+    // ---- RONIN HACHIMAKI ----------------------------------------------------
+    // Woven crimson band with a side knot and a round forehead medallion. The old art
+    // was a band with two loose strips and a rectangular steel plate, which read as a
+    // strap with a buckle; the knot and the round medallion are what make it read as a
+    // tied hachimaki.
     const clothG = ctx.createLinearGradient(0, baseY - 7, 0, baseY + 6);
     clothG.addColorStop(0, '#fb7185');
     clothG.addColorStop(0.45, '#e11d48');
     clothG.addColorStop(1, '#881337');
     ctx.fillStyle = clothG;
 
-    // Twin wind-whipped knot tails on the left
-    ctx.beginPath();
-    ctx.moveTo(cx - 21, baseY - 2);
-    ctx.quadraticCurveTo(cx - 33, baseY - 12, cx - 40, baseY - 7);
-    ctx.lineTo(cx - 37, baseY - 1);
-    ctx.quadraticCurveTo(cx - 30, baseY - 3, cx - 22, baseY + 3);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    // Twin wind-whipped tails with V-notched ends, coming out of the side knot.
+    for (const tail of [
+      { y0: -2, y1: -7, y2: -1, y3: 3, notch: -4.5 },
+      { y0: 1, y1: 9, y2: 12, y3: 5, notch: 8.5 },
+    ]) {
+      ctx.beginPath();
+      ctx.moveTo(cx - 21, baseY + tail.y0);
+      ctx.quadraticCurveTo(cx - 33, baseY + tail.notch, cx - 40, baseY + tail.y1);
+      ctx.lineTo(cx - 37.5, baseY + (tail.y1 + tail.y2) / 2);
+      ctx.lineTo(cx - 36, baseY + tail.y2);
+      ctx.quadraticCurveTo(cx - 29, baseY + (tail.y2 + tail.y3) / 2, cx - 21, baseY + tail.y3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
 
-    ctx.beginPath();
-    ctx.moveTo(cx - 22, baseY + 1);
-    ctx.quadraticCurveTo(cx - 32, baseY + 2, cx - 39, baseY + 9);
-    ctx.lineTo(cx - 34, baseY + 12);
-    ctx.quadraticCurveTo(cx - 27, baseY + 7, cx - 20, baseY + 5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Contoured wrap-around cloth band (grips down at temples y = baseY + 5!)
+    // Contoured wrap-around band gripping down at the temples.
     ctx.fillStyle = clothG;
     ctx.beginPath();
     ctx.moveTo(cx - 26, baseY + 5);
@@ -2337,38 +2359,74 @@ export function drawBakedHatArt(
     ctx.fill();
     ctx.stroke();
 
-    // Brushed stainless forehead guard plate + 4 corner rivets + engraved combat emblem
-    const plateG = ctx.createLinearGradient(cx - 12, baseY - 5, cx + 12, baseY + 4);
-    plateG.addColorStop(0, '#f8fafc');
-    plateG.addColorStop(0.5, '#cbd5e1');
-    plateG.addColorStop(1, '#64748b');
-    ctx.fillStyle = plateG;
-    ctx.lineWidth = 2.1;
+    // Ivory woven weft ticks plus a single warp line: cloth, not painted metal.
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,247,237,0.5)';
+    ctx.lineWidth = 1.05;
+    for (let i = -5; i <= 5; i++) {
+      const wx = cx + i * 4.6;
+      ctx.beginPath();
+      ctx.moveTo(wx - 1.6, baseY + 4.4);
+      ctx.lineTo(wx + 1.6, baseY - 4.2);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(255,247,237,0.72)';
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.roundRect(cx - 12.5, baseY - 4.8, 25, 8.2, 2.5);
+    ctx.moveTo(cx - 24, baseY + 1.6);
+    ctx.quadraticCurveTo(cx, baseY - 4.4, cx + 24, baseY + 1.6);
+    ctx.stroke();
+    ctx.restore();
+
+    // Side knot the tails emerge from, with two wrap turns over it.
+    const knotG = ctx.createRadialGradient(cx - 22, baseY - 1, 1, cx - 22, baseY + 1, 7.5);
+    knotG.addColorStop(0, '#fb7185');
+    knotG.addColorStop(0.55, '#e11d48');
+    knotG.addColorStop(1, '#881337');
+    ctx.fillStyle = knotG;
+    ctx.beginPath();
+    ctx.ellipse(cx - 22.5, baseY + 0.5, 5.4, 4.6, -0.32, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-
-    ctx.fillStyle = '#0f172a';
-    for (const [rx, ry] of [
-      [-9.8, -2.4],
-      [9.8, -2.4],
-      [-9.8, 1.0],
-      [9.8, 1.0],
-    ]) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(7,9,20,0.6)';
+    ctx.lineWidth = 1;
+    for (const dy of [-1.6, 1.2]) {
       ctx.beginPath();
-      ctx.arc(cx + rx, baseY + ry, 1.0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(cx - 26.4, baseY + dy);
+      ctx.quadraticCurveTo(cx - 22.5, baseY + dy - 2.2, cx - 18.6, baseY + dy);
+      ctx.stroke();
     }
-    ctx.strokeStyle = '#1e293b';
-    ctx.lineWidth = 1.5;
+    ctx.restore();
+
+    // Round gold-rimmed forehead medallion with an ivory rising-sun disc. The old
+    // rectangular plate with four corner rivets read as armour bolted to cloth.
+    const mg = ctx.createRadialGradient(cx - 1.4, baseY - 2.4, 0.6, cx, baseY - 1, 6.2);
+    mg.addColorStop(0, '#fef9c3');
+    mg.addColorStop(0.55, '#f59e0b');
+    mg.addColorStop(1, '#92400e');
+    ctx.fillStyle = mg;
     ctx.beginPath();
-    ctx.moveTo(cx - 5, baseY - 0.7);
-    ctx.lineTo(cx + 5, baseY - 0.7);
+    ctx.arc(cx, baseY - 1, 5.2, 0, Math.PI * 2);
+    ctx.fill();
     ctx.stroke();
-    drawShapeCrestEmblem(ctx, shape, cx, baseY - 0.7, 2.6, '#cbd5e1', INK);
-  ctx.restore();
-    drawShapeMatchedSeatCollar(ctx, cx, baseY, 26, geom, '#e11d48', INK);
+    ctx.fillStyle = '#fff7ed';
+    ctx.beginPath();
+    ctx.arc(cx, baseY - 1, 3.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#e11d48';
+    ctx.lineWidth = 1.1;
+    for (let a = 0; a < 8; a++) {
+      const ang = (a / 8) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * 1.2, baseY - 1 + Math.sin(ang) * 1.2);
+      ctx.lineTo(cx + Math.cos(ang) * 2.8, baseY - 1 + Math.sin(ang) * 2.8);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 2.8;
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 25, geom, '#e11d48', INK);
   } else if (hat === 'straw_hat') {
     drawCrownShadow(26, 4.2);
     // Dark underside shade of curved wide bamboo-straw brim
@@ -2681,6 +2739,8 @@ export function drawBakedHatArt(
       ctx.fill();
       ctx.restore();
     }
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 22, geom, '#22d3ee', INK);
   } else if (hat === 'astronaut_helm') {
     drawCrownShadow(23, 3.8);
     // Twin telemetry antennae with cyan beacon tips
@@ -2726,100 +2786,194 @@ export function drawBakedHatArt(
     ctx.beginPath();
     ctx.ellipse(cx - 6, baseY - 11.5, 5.5, 1.8, -0.2, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 22, geom, '#cbd5e1', INK);
   } else if (hat === 'chef_toque') {
     drawCrownShadow(19, 3.4);
-    // Fluffy 5-lobe French Master Chef pleated toque blanche
-    const puffG = ctx.createLinearGradient(0, baseY - 33, 0, baseY);
-    puffG.addColorStop(0, '#ffffff');
-    puffG.addColorStop(0.7, '#f1f5f9');
-    puffG.addColorStop(1, '#cbd5e1');
-    ctx.fillStyle = puffG;
-    for (const [ox, oy, r] of [
-      [-13, baseY - 17, 8.5],
-      [13, baseY - 17, 8.5],
-      [-7, baseY - 22, 9.5],
-      [7, baseY - 22, 9.5],
-      [0, baseY - 24, 10.5],
-    ]) {
+    // ---- IRON SOUS TOQUE ----------------------------------------------------
+    // The hat is named for iron, so it is steel: five hammered pleat lobes over a brow
+    // plate with a dark vision slit. The old art was white cotton with a crimson
+    // sweatband, which contradicted the name and matched nothing else in the row.
+    const STEEL_HI = '#f8fafc';
+    const STEEL_MID = '#cbd5e1';
+    const STEEL_LO = '#64748b';
+    const STEEL_DEEP = '#334155';
+    const lobes: { dx: number; h: number; w: number }[] = [
+      { dx: -13, h: 17, w: 7.5 },
+      { dx: -6.5, h: 22, w: 8 },
+      { dx: 0, h: 25, w: 8.4 },
+      { dx: 6.5, h: 22, w: 8 },
+      { dx: 13, h: 17, w: 7.5 },
+    ];
+    for (const lb of lobes) {
+      const lg = ctx.createLinearGradient(cx + lb.dx - lb.w, 0, cx + lb.dx + lb.w, 0);
+      lg.addColorStop(0, STEEL_HI);
+      lg.addColorStop(0.4, STEEL_MID);
+      lg.addColorStop(0.8, STEEL_LO);
+      lg.addColorStop(1, STEEL_DEEP);
+      ctx.fillStyle = lg;
       ctx.beginPath();
-      ctx.arc(cx + ox, oy, r, 0, Math.PI * 2);
+      ctx.moveTo(cx + lb.dx - lb.w, baseY - 4);
+      ctx.quadraticCurveTo(cx + lb.dx - lb.w * 0.9, baseY - 4 - lb.h, cx + lb.dx, baseY - 4 - lb.h);
+      ctx.quadraticCurveTo(cx + lb.dx + lb.w * 0.9, baseY - 4 - lb.h, cx + lb.dx + lb.w, baseY - 4);
+      ctx.closePath();
       ctx.fill();
       ctx.stroke();
-    }
-    ctx.fillStyle = puffG;
-    ctx.beginPath();
-    ctx.moveTo(cx - 17.5, baseY - 16);
-    ctx.lineTo(cx + 17.5, baseY - 16);
-    ctx.lineTo(cx + 18.5, baseY + 1.5);
-    ctx.quadraticCurveTo(cx, baseY - 1.5, cx - 18.5, baseY + 1.5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Pleat crease lines
-    ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
-    ctx.lineWidth = 1.4;
-    for (const px of [-9, -3, 3, 9]) {
+      // Warm rim on the lit side, cool rim on the shade side: edge separation so
+      // adjacent steel lobes do not merge into one grey mass.
+      ctx.save();
+      ctx.lineWidth = 1.1;
+      ctx.strokeStyle = 'rgba(252,217,168,0.75)';
       ctx.beginPath();
-      ctx.moveTo(cx + px, baseY - 18);
-      ctx.lineTo(cx + px * 0.9, baseY - 5);
+      ctx.moveTo(cx + lb.dx - lb.w + 1, baseY - 5);
+      ctx.quadraticCurveTo(cx + lb.dx - lb.w * 0.8, baseY - 4 - lb.h + 1.5, cx + lb.dx - 1, baseY - 3.5 - lb.h);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(191,219,254,0.6)';
+      ctx.beginPath();
+      ctx.moveTo(cx + lb.dx + lb.w - 1, baseY - 5);
+      ctx.quadraticCurveTo(cx + lb.dx + lb.w * 0.8, baseY - 4 - lb.h + 1.5, cx + lb.dx + 1, baseY - 3.5 - lb.h);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // Hammered pleat seams between lobes.
+    ctx.save();
+    ctx.strokeStyle = 'rgba(51,65,85,0.7)';
+    ctx.lineWidth = 1.2;
+    for (const sx of [-9.8, -3.3, 3.3, 9.8]) {
+      ctx.beginPath();
+      ctx.moveTo(cx + sx, baseY - 5);
+      ctx.quadraticCurveTo(cx + sx * 1.15, baseY - 14, cx + sx * 1.05, baseY - 21);
       ctx.stroke();
     }
-
-    // Fitted gourmet crimson-piped sweatband hugging the brow
-    ctx.strokeStyle = '#070914';
-    ctx.lineWidth = 2.5;
-    ctx.fillStyle = '#e11d48';
+    ctx.restore();
+    // Brow plate with a dark vision slit and two glint pixels, plus a rivet row.
+    const pg = ctx.createLinearGradient(0, baseY - 6, 0, baseY + 6);
+    pg.addColorStop(0, STEEL_MID);
+    pg.addColorStop(0.5, STEEL_LO);
+    pg.addColorStop(1, STEEL_DEEP);
+    ctx.fillStyle = pg;
     ctx.beginPath();
-    ctx.moveTo(cx - 19, baseY - 3.5);
-    ctx.quadraticCurveTo(cx, baseY - 6, cx + 19, baseY - 3.5);
-    ctx.lineTo(cx + 19, baseY + 2.2);
-    ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 19, baseY + 2.2);
+    ctx.moveTo(cx - 19, baseY - 5);
+    ctx.quadraticCurveTo(cx, baseY - 8, cx + 19, baseY - 5);
+    ctx.lineTo(cx + 18, baseY + 4);
+    ctx.quadraticCurveTo(cx, baseY + 7, cx - 18, baseY + 4);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = '#0b1020';
+    ctx.fillRect(cx - 13, baseY - 1.6, 26, 2.6);
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fillRect(cx - 11, baseY - 1.2, 3, 1);
+    ctx.fillRect(cx + 6, baseY - 1.2, 3, 1);
+    ctx.fillStyle = STEEL_HI;
+    for (let i = -3; i <= 3; i++) {
+      ctx.beginPath();
+      ctx.arc(cx + i * 5.4, baseY + 2.6, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 19, geom, '#cbd5e1', INK);
   } else if (hat === 'jester_cap') {
     drawCrownShadow(21, 3.6);
-    // Tailored twin-horned crimson & royal-violet court jester hood + brass bells!
-    const drawLobe = (dir: -1 | 1, topCol: string, botCol: string) => {
-      const lg = ctx.createLinearGradient(cx, baseY - 28, cx + dir * 30, baseY);
+    // ---- HARLEQUIN BELLS ----------------------------------------------------
+    // Twin-horned court hood with harlequin diamond motley down each horn and a brass
+    // bell at every tip. The old horns were two flat gradients, so the motley and the
+    // bells' rim gradient and mouth slit are what make it read as a jester's hood.
+    const drawHorn = (dir: -1 | 1, topCol: string, botCol: string) => {
+      const lg = ctx.createLinearGradient(cx, baseY - 26, cx + dir * 30, baseY);
       lg.addColorStop(0, topCol);
       lg.addColorStop(1, botCol);
       ctx.fillStyle = lg;
       ctx.beginPath();
-      ctx.moveTo(cx, baseY);
-      ctx.quadraticCurveTo(cx + dir * 9, baseY - 26, cx + dir * 31, baseY - 17);
-      ctx.quadraticCurveTo(cx + dir * 21, baseY - 9, cx + dir * 19.5, baseY + 1);
+      ctx.moveTo(cx + dir * 4, baseY - 8);
+      ctx.quadraticCurveTo(cx + dir * 16, baseY - 26, cx + dir * 27, baseY - 18);
+      ctx.quadraticCurveTo(cx + dir * 30, baseY - 10, cx + dir * 26, baseY - 4);
+      ctx.quadraticCurveTo(cx + dir * 16, baseY - 8, cx + dir * 10, baseY - 2);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-
-      ctx.fillStyle = '#facc15';
+      // Harlequin diamonds along the horn's spine.
+      ctx.save();
+      ctx.fillStyle = 'rgba(250,204,21,0.9)';
+      for (let t = 0.18; t < 0.92; t += 0.24) {
+        const dx = cx + dir * (4 + t * 22);
+        const dy = baseY - 8 - Math.sin(t * Math.PI) * 13;
+        ctx.beginPath();
+        ctx.moveTo(dx, dy - 2.6);
+        ctx.lineTo(dx + 2.1, dy);
+        ctx.lineTo(dx, dy + 2.6);
+        ctx.lineTo(dx - 2.1, dy);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+      // Brass bell: rim gradient, mouth slit, one white catch-light.
+      const bx = cx + dir * 27.5;
+      const by = baseY - 16.5;
+      const bg = ctx.createRadialGradient(bx - 1, by - 1.4, 0.5, bx, by, 4.4);
+      bg.addColorStop(0, '#fef3c7');
+      bg.addColorStop(0.5, '#f59e0b');
+      bg.addColorStop(1, '#78350f');
+      ctx.fillStyle = bg;
       ctx.beginPath();
-      ctx.arc(cx + dir * 32, baseY - 16, 3.8, 0, Math.PI * 2);
+      ctx.arc(bx, by, 3.6, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(bx - 2.2, by + 1.6);
+      ctx.quadraticCurveTo(bx, by + 2.6, bx + 2.2, by + 1.6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(bx, by + 2.2);
+      ctx.lineTo(bx, by + 3.4);
+      ctx.stroke();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 2.8;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(bx - 1.3, by - 1.5, 0.8, 0, Math.PI * 2);
+      ctx.fill();
     };
-    drawLobe(-1, '#fb7185', '#be123c');
-    drawLobe(1, '#a855f7', '#581c87');
-
-    // Curved golden scalloped brow band hugging the head
-    const bg = ctx.createLinearGradient(0, baseY - 5, 0, baseY + 3);
-    bg.addColorStop(0, '#fef08a');
-    bg.addColorStop(1, '#d97706');
-    ctx.fillStyle = bg;
+    drawHorn(-1, '#e11d48', '#881337');
+    drawHorn(1, '#7c3aed', '#4c1d95');
+    // Scalloped brow edge over a gold band.
+    ctx.fillStyle = '#facc15';
     ctx.beginPath();
-    ctx.moveTo(cx - 20.5, baseY + 2.5);
-    ctx.quadraticCurveTo(cx, baseY - 2.0, cx + 20.5, baseY + 2.5);
-    ctx.lineTo(cx + 20, baseY - 3.5);
-    ctx.quadraticCurveTo(cx, baseY - 7.0, cx - 20, baseY - 3.5);
+    ctx.moveTo(cx - 21, baseY - 4);
+    ctx.quadraticCurveTo(cx, baseY - 8, cx + 21, baseY - 4);
+    ctx.lineTo(cx + 20, baseY + 3);
+    ctx.quadraticCurveTo(cx, baseY - 0.5, cx - 20, baseY + 3);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-  ctx.restore();
+    ctx.fillStyle = '#e11d48';
+    for (let i = -3; i <= 3; i++) {
+      ctx.beginPath();
+      ctx.arc(cx + i * 6, baseY + 2.4, 2.4, 0, Math.PI);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+    drawShapeMatchedSeatCollar(ctx, cx, baseY, 21, geom, '#facc15', INK);
   } else {
     drawHyperStylizedHat(ctx, hat, cx, baseY, drawCrownShadow, shape);
   }
+
+  // ------------------------------------------------------------------
+  // Registry-wide shading: one call, all 30 hats.
+  //
+  // Placed after the whole chain and after every branch has released the crown clip,
+  // so all 30 hats are shaded in the same canvas state. Before this there were 12
+  // hats shaded inside this clip and 18 inside `drawHyperStylizedHat`'s own clip,
+  // each with hand-picked gradient stops -- which is why the dark mythic hats
+  // vanished into the card background while the bright ones popped.
+  //
+  // `source-atop` means the bevel only paints where hat pixels already exist, so
+  // releasing the clip first does not let it spill onto the head or the card.
+  // ------------------------------------------------------------------
+  applyHatShading(ctx, getHatSpec(hat), shape, cx, baseY);
 }
 
 export function getHatTexture(scene: Phaser.Scene, hat: HatId, shape: ShapeId | 'boss_octa' = 'square'): string | null {
@@ -9357,4 +9511,281 @@ export function generateAllTextures(scene: Phaser.Scene): void {
     st.batching = false;
     flushAtlasStateToGPU(scene, st);
   }
+}
+
+/* ========================================================================== */
+/*  HAT SHOP CARD HERO ART                                                     */
+/*                                                                              */
+/*  The card used to composite a fixed 0.76x hat sprite in a corner, which left  */
+/*  the hat's ink at roughly 18% of the panel: every mythic crown read as the    */
+/*  same dark smudge. These bakers measure the hat's real ink inside its baked   */
+/*  84x56 canvas and frame it to fill the card's art rect, seated on a frosted   */
+/*  glass bust placed from the hat's own crown contact line, with the three      */
+/*  legibility passes (rim silhouette, top-left specular bevel, bottom-right     */
+/*  shade) composited in the same bake so dark hats keep an edge on #0b1020.     */
+/* ========================================================================== */
+
+/**
+ * A throwaway canvas for compositing passes that must not register a texture.
+ *
+ * The legibility passes need to composite against the hat's own alpha, which means an
+ * offscreen layer; routing it through the texture manager would leak a key per card.
+ */
+function makeScratchCanvas(w: number, h: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(2, Math.round(w));
+  canvas.height = Math.max(2, Math.round(h));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('2d context unavailable for hat card scratch canvas');
+  return { canvas, ctx };
+}
+
+/**
+ * Read a baked texture's alpha as a logical-pixel grid.
+ *
+ * Downsampled from the HD source by averaging each SS x SS block, because the ink
+ * measurement drives a framing scale in LOGICAL units and a per-HD-pixel scan would
+ * both cost more and disagree with the logical canvas the framing maths uses.
+ * Returns null when the source is not a readable canvas, so callers fall back rather
+ * than framing from nothing.
+ */
+export function readTextureAlphaGrid(
+  scene: Phaser.Scene,
+  key: string,
+  logicalW: number,
+  logicalH: number
+): Uint8ClampedArray | null {
+  const tex = scene.textures.get(key);
+  if (!tex) return null;
+  const src = tex.getSourceImage() as HTMLCanvasElement | null;
+  if (!src || typeof src.getContext !== 'function' || !src.width || !src.height) return null;
+  const sctx = src.getContext('2d', { willReadFrequently: true });
+  if (!sctx) return null;
+  let data: Uint8ClampedArray;
+  try {
+    data = sctx.getImageData(0, 0, src.width, src.height).data;
+  } catch {
+    return null;
+  }
+  const out = new Uint8ClampedArray(logicalW * logicalH);
+  const sx = src.width / logicalW;
+  const sy = src.height / logicalH;
+  for (let y = 0; y < logicalH; y++) {
+    const y0 = Math.floor(y * sy);
+    const y1 = Math.max(y0 + 1, Math.floor((y + 1) * sy));
+    for (let x = 0; x < logicalW; x++) {
+      const x0 = Math.floor(x * sx);
+      const x1 = Math.max(x0 + 1, Math.floor((x + 1) * sx));
+      let sum = 0;
+      let n = 0;
+      for (let yy = y0; yy < y1 && yy < src.height; yy++) {
+        for (let xx = x0; xx < x1 && xx < src.width; xx++) {
+          sum += data[(yy * src.width + xx) * 4 + 3];
+          n++;
+        }
+      }
+      out[y * logicalW + x] = n > 0 ? sum / n : 0;
+    }
+  }
+  return out;
+}
+
+/**
+ * Rarity-tinted radial backlight behind the hero art.
+ *
+ * Drawn at full strength here and multiplied by RARITY_BACKLIGHT_ALPHA at the card, so
+ * the readability budget lives in HatCardFraming rather than baked into pixels.
+ */
+export function getHatCardGlowTexture(scene: Phaser.Scene, tierHex: number): string {
+  const key = `hat_card_glow_${tierHex.toString(16)}`;
+  if (scene.textures.exists(key)) return key;
+  makeHDCanvas(scene, key, HAT_CARD_W, HAT_CARD_H, (ctx) => {
+    const cx = HERO_ART_RECT.x + HERO_ART_RECT.w / 2;
+    const cy = HERO_ART_RECT.y + HERO_ART_RECT.h / 2;
+    const hexCss = `#${tierHex.toString(16).padStart(6, '0')}`;
+    const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, HERO_ART_RECT.w * 0.62);
+    g.addColorStop(0, withAlpha(`#${tierHex.toString(16).padStart(6, '0')}`, 0.95));
+    g.addColorStop(0.45, withAlpha(`#${tierHex.toString(16).padStart(6, '0')}`, 0.42));
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, HAT_CARD_W, HAT_CARD_H);
+    // A soft elliptical floor pool so the bust reads as standing on something.
+    const f = ctx.createRadialGradient(cx, cy + HERO_ART_RECT.h * 0.42, 2, cx, cy + HERO_ART_RECT.h * 0.42, HERO_ART_RECT.w * 0.4);
+    f.addColorStop(0, withAlpha(hexCss, 0.5));
+    f.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.save();
+    ctx.translate(cx, cy + HERO_ART_RECT.h * 0.42);
+    ctx.scale(1, 0.32);
+    ctx.translate(-cx, -(cy + HERO_ART_RECT.h * 0.42));
+    ctx.fillStyle = f;
+    ctx.fillRect(0, 0, HAT_CARD_W, HAT_CARD_H);
+    ctx.restore();
+  });
+  return key;
+}
+
+/**
+ * The frosted glass mannequin bust the hero hat is seated on.
+ *
+ * Deliberately faint: it exists to give the hat a head to sit on and a scale cue, not to
+ * compete with the hat. Its crown apex is placed at the hat's own crown contact point so
+ * the hat seats where a head would actually be.
+ */
+function drawGlassBust(ctx: CanvasRenderingContext2D, crownX: number, crownY: number): void {
+  const headR = 13;
+  const headCY = crownY + headR * 0.82;
+  ctx.save();
+  ctx.fillStyle = `rgba(148,163,184,${GLASS_BUST_ALPHA})`;
+  // Shoulders first, so the head overlaps them.
+  ctx.beginPath();
+  ctx.moveTo(crownX - 26, crownY + 46);
+  ctx.quadraticCurveTo(crownX - 24, headCY + headR * 0.7, crownX - 12, headCY + headR * 0.85);
+  ctx.lineTo(crownX + 12, headCY + headR * 0.85);
+  ctx.quadraticCurveTo(crownX + 24, headCY + headR * 0.7, crownX + 26, crownY + 46);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(crownX, headCY, headR, 0, Math.PI * 2);
+  ctx.fill();
+  // A lit rim on the head's upper-left so the bust has a form even at 14% alpha.
+  ctx.strokeStyle = `rgba(226,232,240,${GLASS_BUST_ALPHA * 1.9 > 1 ? 1 : GLASS_BUST_ALPHA * 1.9})`;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(crownX, headCY, headR - 0.7, Math.PI * 1.05, Math.PI * 1.85);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Bake one hat's framed hero art for its shop card.
+ *
+ * Measure -> frame -> blit -> three legibility passes, all in one bake so the card adds
+ * a single image instead of compositing four at draw time.
+ */
+export function getHatCardHeroTexture(
+  scene: Phaser.Scene,
+  hat: HatId,
+  shape: ShapeId | 'boss_octa'
+): string {
+  const key = `hat_card_hero_${hat}_${shape}`;
+  if (scene.textures.exists(key)) return key;
+  const hatKey = getHatTexture(scene, hat, shape);
+
+  makeHDCanvas(scene, key, HAT_CARD_W, HAT_CARD_H, (ctx) => {
+    // A card that frames its hat generically beats a card that throws: the shop builds
+    // one card per hat in a single loop, so an exception in any one bake used to abort
+    // the loop and leave the grid showing every hat before the failing one and none
+    // after. The fancy path is therefore best-effort with a conservative fallback.
+    try {
+      bakeHatCardHero(ctx, scene, hatKey);
+    } catch {
+      const src = hatKey
+        ? (scene.textures.get(hatKey).getSourceImage() as HTMLCanvasElement | null)
+        : null;
+      drawGlassBust(ctx, HERO_ART_RECT.x + HERO_ART_RECT.w / 2, HERO_ART_RECT.y + HERO_ART_RECT.h * 0.62);
+      if (src && src.width) {
+        const sc = 1.6;
+        ctx.drawImage(
+          src, 0, 0, src.width, src.height,
+          HERO_ART_RECT.x + (HERO_ART_RECT.w - HAT_CANVAS_W * sc) / 2,
+          HERO_ART_RECT.y + (HERO_ART_RECT.h - HAT_CANVAS_H * sc) / 2,
+          HAT_CANVAS_W * sc, HAT_CANVAS_H * sc
+        );
+      }
+    }
+  });
+  return key;
+}
+
+/**
+ * The measured hero bake: ink scan -> framing -> glass bust -> hat -> legibility passes.
+ */
+function bakeHatCardHero(
+  ctx: CanvasRenderingContext2D,
+  scene: Phaser.Scene,
+  hatKey: string | null
+): void {
+  {
+    // Measure FIRST: the bust has to sit under the hat's real crown point, and the
+    // framing has to come from the hat's real ink, so neither can be drawn before the
+    // scan. A hat whose pixels cannot be read falls back rather than framing from
+    // nothing.
+    const grid = hatKey ? readTextureAlphaGrid(scene, hatKey, HAT_CANVAS_W, HAT_CANVAS_H) : null;
+    const ink = grid
+      ? measureInkBox((x, y) => grid[y * HAT_CANVAS_W + x], HAT_CANVAS_W, HAT_CANVAS_H, INK_ALPHA_THRESHOLD)
+      : null;
+    const fr = computeHeroFraming(ink);
+    drawGlassBust(ctx, fr.crownX, fr.crownY);
+    if (!hatKey) return; // `none`: the bust alone is the honest picture.
+
+    const src = scene.textures.get(hatKey).getSourceImage() as HTMLCanvasElement;
+    if (!src || !src.width) return;
+
+    // The hat goes into a scratch canvas at card resolution so the legibility passes
+    // composite against the hat's own alpha instead of the bust's.
+    const pw = Math.max(2, Math.round(HAT_CARD_W * SS));
+    const ph = Math.max(2, Math.round(HAT_CARD_H * SS));
+    const layer = makeScratchCanvas(pw, ph);
+    const lctx = layer.ctx;
+    lctx.imageSmoothingEnabled = true;
+    lctx.imageSmoothingQuality = 'high';
+    lctx.scale(SS, SS);
+    lctx.drawImage(src, 0, 0, src.width, src.height, fr.x, fr.y, HAT_CANVAS_W * fr.scale, HAT_CANVAS_H * fr.scale);
+
+    // Pass 1: a flat ink-coloured silhouette of the hat, drawn at eight offsets BEHIND
+    // it, so a dark hat keeps a crisp edge against a dark card.
+    const sil = makeScratchCanvas(pw, ph);
+    sil.ctx.drawImage(layer.canvas, 0, 0);
+    sil.ctx.globalCompositeOperation = 'source-in';
+    sil.ctx.fillStyle = '#0b1020';
+    sil.ctx.fillRect(0, 0, pw, ph);
+    const d = RIM_CONTRAST_PX * SS;
+    for (const [ox, oy] of [
+      [-d, 0], [d, 0], [0, -d], [0, d],
+      [-d * 0.7, -d * 0.7], [d * 0.7, -d * 0.7], [-d * 0.7, d * 0.7], [d * 0.7, d * 0.7],
+    ]) {
+      ctx.drawImage(sil.canvas, ox, oy, pw, ph, 0, 0, pw, ph);
+    }
+
+    // Passes 2+3: crisp top-left specular bevel and bottom-right shade. Shifting the
+    // silhouette under `source-atop` lights exactly the edge pixels that face the key
+    // light and shades the ones that face away.
+    const b = SPECULAR_BEVEL_PX * SS;
+    lctx.globalCompositeOperation = 'source-atop';
+    lctx.globalAlpha = 0.8;
+    lctx.drawImage(sil.canvas, -b, -b);
+    lctx.globalAlpha = 0.5;
+    lctx.drawImage(sil.canvas, b, b);
+    lctx.globalAlpha = 1;
+    lctx.globalCompositeOperation = 'source-over';
+
+    ctx.drawImage(layer.canvas, 0, 0, pw, ph, 0, 0, pw, ph);
+  }
+}
+
+/**
+ * The hover glint sweep: one diagonal soft-white band across the card, ADD-blended and
+ * alpha-animated by the card. Baked once, shared by every card.
+ */
+export function getHatCardGlintTexture(scene: Phaser.Scene): string {
+  const key = 'hat_card_glint';
+  if (scene.textures.exists(key)) return key;
+  makeHDCanvas(scene, key, HAT_CARD_W, HAT_CARD_H, (ctx) => {
+    ctx.save();
+    ctx.translate(HAT_CARD_W / 2, HAT_CARD_H / 2);
+    ctx.rotate((-20 * Math.PI) / 180);
+    const g = ctx.createLinearGradient(-HAT_CARD_W * 0.5, 0, HAT_CARD_W * 0.5, 0);
+    g.addColorStop(0, 'rgba(255,255,255,0)');
+    g.addColorStop(0.42, 'rgba(255,255,255,0)');
+    g.addColorStop(0.5, 'rgba(255,255,255,0.85)');
+    g.addColorStop(0.58, 'rgba(255,255,255,0)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(-HAT_CARD_W, -HAT_CARD_H, HAT_CARD_W * 2, HAT_CARD_H * 2);
+    ctx.restore();
+  });
+  return key;
 }
