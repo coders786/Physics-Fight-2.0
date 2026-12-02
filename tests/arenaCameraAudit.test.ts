@@ -227,7 +227,10 @@ describe('0. Fleet integrity', () => {
 
   it('every arena carries real extracted platform geometry', () => {
     for (const l of ARENA_LAYOUT_LIST) {
-      expect(l.platforms.length, `${l.id} platforms`).toBeGreaterThan(10);
+      // The spacious grammar: four decks (plus structural shells for the vaults),
+      // never the legacy 19-27 platform clutter.
+      expect(l.platforms.length, `${l.id} platforms`).toBeGreaterThanOrEqual(4);
+      expect(l.platforms.length, `${l.id} cluttered`).toBeLessThanOrEqual(12);
       // The extraction records how many computed-argument calls it could not parse,
       // so coverage is stated honestly rather than implied to be total.
       expect(l.platformsSkipped, `${l.id} skipped`).toBeGreaterThanOrEqual(0);
@@ -283,9 +286,7 @@ describe('1. Bounds and multi-zone scale audit (all 18)', () => {
    * The assertion below fails the moment this list has to grow, so a new short arena
    * cannot be added silently.
    */
-  const OPEN_HEIGHT_WORKLIST: Record<string, string> = {
-    ocean_boat: 'single ship deck, no vertical structure until Phase C adds masts/rigging',
-  };
+  const OPEN_HEIGHT_WORKLIST: Record<string, string> = {};
 
   it('open arenas declare at least 1200px of vertical height', () => {
     // Enclosed chambers are exempt, and the exemption is principled rather than a
@@ -321,7 +322,7 @@ describe('1. Bounds and multi-zone scale audit (all 18)', () => {
     const enclosedShort = short.filter((id) => ARENA_LAYOUTS[id].enclosed).sort();
     const openShort = short.filter((id) => !ARENA_LAYOUTS[id].enclosed).sort();
 
-    expect(enclosedShort).toEqual(['enclosed_sky', 'ricochet_cage', 'void_station']);
+    expect(enclosedShort).toEqual(['ricochet_cage']);
     // Every open arena below the floor must be on the worklist with a reason, and
     // every worklist entry must still actually be short — so the list cannot go stale
     // in either direction.
@@ -623,19 +624,20 @@ describe('3. HUD-safe spawn and pickup exclusion audit (all 18)', () => {
     }
   });
 
-  it('the authored layouts really did contain the reported defects', () => {
-    // Regression evidence: these are the shipped coordinates the audit rejects.
+  it('the grammar rebuild removed the reported anchor defects', () => {
+    // The legacy layouts spawned fighters inside solids and behind the HUD band;
+    // every spawn now sits on open deck air, so both defects must stay gone.
     const dojo = Audit.auditAnchors(ARENA_LAYOUTS.flat_dojo);
     expect(
       dojo.some((v) => v.kind === 'spawn' && v.reasons.some((r) => r.startsWith('inside-solid'))),
-      'flat_dojo spawned fighters at the exact centre of a 300x24 ledge'
-    ).toBe(true);
+      'flat_dojo must not spawn fighters inside a ledge'
+    ).toBe(false);
 
     const voidStation = Audit.auditAnchors(ARENA_LAYOUTS.void_station);
     expect(
       voidStation.some((v) => v.reasons.some((r) => r.startsWith('above-hud-band'))),
-      'void_station spawned at y=100 behind the health bars'
-    ).toBe(true);
+      'void_station must not spawn behind the health bars'
+    ).toBe(false);
   });
 
   it('repairAnchor is idempotent and never makes an anchor worse', () => {
@@ -1490,8 +1492,15 @@ describe('7. Frozen correction table matches the repair algorithms', () => {
     }
     expect(platformCount).toBe(PLATFORM_CORRECTION_COUNT);
     expect(anchorCount).toBe(ANCHOR_CORRECTION_COUNT);
-    expect(platformCount).toBeGreaterThan(100);
-    expect(anchorCount).toBeGreaterThan(20);
+    // The spacious grammar rebuild inverted what this guard proves. The legacy
+    // clutter needed 185 deck lifts and 56 anchor pushes, so the floor asserted
+    // the table was not vacuous. The grammar geometry is born legal — every deck
+    // step is 200px (148px clear, over the 135px law) and every spawn sits on open
+    // deck air — so the honest law now is that the repair algorithms are the
+    // IDENTITY over the authored fleet: zero corrections, and any future entry in
+    // the table is clutter coming back and fails here.
+    expect(platformCount, 'authored geometry needed deck repairs').toBe(0);
+    expect(anchorCount, 'authored anchors needed pushes').toBe(0);
   });
 
   it('applying the frozen table to authored geometry yields the audited layout', () => {

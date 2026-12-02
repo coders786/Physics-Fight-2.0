@@ -270,17 +270,13 @@ export function repairLayout(layout: ArenaLayoutSpec): {
     }
   }
 
-  const original = layout.platforms.map((p) => toPlatformRect(p));
+  // Repairs only ever change Y. Rebuilding from the rects would swap a rotated
+  // deck's authored span for its AABB width and drop the colour/mode/restitution
+  // tail, so the tuple is carried through verbatim apart from the lifted centre.
   const platforms: ArenaLayoutSpec['platforms'] = rects.map((r, i) => {
-    const o = original[i];
-    return [
-      o ? o.x : r.x,
-      round2(r.y),
-      o ? o.w : r.w,
-      o ? o.h : r.h,
-      r.angle,
-      r.destructible,
-    ];
+    const t = layout.platforms[i];
+    if (!t) return [r.x, round2(r.y), r.w, r.h, r.angle, r.destructible] as typeof t;
+    return [t[0], round2(r.y), t[2], t[3], t[4], t[5], ...t.slice(6)] as typeof t;
   });
 
   const corrections: GeometryCorrection[] = [];

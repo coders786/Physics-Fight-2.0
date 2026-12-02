@@ -3,377 +3,121 @@
  *
  * Frozen, audit-verified geometry corrections for all 18 arenas (pillars 1 and 3).
  *
- * Every entry was produced by running `repairLayout` (`src/systems/ArenaRepairs.ts`)
- * over the shipped `ArenaBuilder` geometry captured in `src/data/ArenaLayouts.ts`,
- * then re-auditing the result with `src/systems/ArenaAudit.ts`. The arena audit
- * suite asserts that the corrected layouts satisfy every threshold in the brief, so
- * regenerating this file cannot silently drift from the spec.
- *
- * Corrections are keyed by the **authored** arguments of the `addPlatform` call and
- * the authored spawn/pickup coordinate, so `ArenaBuilder` can apply them with an
- * O(1) lookup at build time and the `isGrand4P` 4-player variants — which use
- * different coordinates — are simply not matched and stay exactly as authored.
+ * Regenerated over the spacious grammar rebuild: every entry was produced by
+ * running `repairLayout` (`src/systems/ArenaRepairs.ts`) over the authored
+ * `src/data/ArenaLayouts.ts` tuples, then re-auditing with `src/systems/ArenaAudit.ts`.
+ * Corrections are keyed by the **authored** platform arguments and anchor
+ * coordinate, so `ArenaBuilder` applies them with an O(1) lookup at build time.
  *
  * Two kinds of repair are baked in:
  *
- * 1. `platformY` — raises a deck that either sat too close under another deck
- *    (head-bonk ceiling over a jump arc) or hung too low over lava (a fighter-sized
- *    crush gap). Lifts are capped at `MAX_REPAIR_LIFT_PX` per deck; walls and shell
- *    blocks are never moved, so blast zones are untouched.
- * 2. `anchors` — pushes a fighter spawn or weapon drop out of the top HUD danger
- *    band, inside the outer wall inset, out of the hazard, and out of any solid
- *    interior. `flat_dojo` spawned fighters at exactly the centre of a 300x24
- *    ledge, and `void_station`/`enclosed_sky`/`earth_core` spawned them at
- *    y=80..154 behind the health bars.
+ * 1. `platformY` — raises a deck that sat too close under another deck or too
+ *    low over a hazard. Walls and shell blocks are never moved.
+ * 2. `anchors` — pushes a fighter spawn or weapon drop out of the HUD danger
+ *    band, inside the outer wall inset, out of the hazard and out of solids.
  *
- * Coverage: 185 deck corrections and 56 anchor corrections across 18 arenas.
+ * Coverage: 0 deck corrections and 0 anchor corrections across 18 arenas.
  *
- *   flat_dojo        16 decks,  2 anchors
- *   lava_pit          9 decks,  0 anchors
- *   ocean_boat        8 decks,  0 anchors
- *   glass_bridge      8 decks,  2 anchors
- *   ricochet_cage     8 decks,  3 anchors
- *   box_warehouse    11 decks,  2 anchors
- *   sky_shrine        8 decks,  4 anchors
- *   boss_citadel      9 decks,  5 anchors
- *   enclosed_sky      4 decks,  4 anchors
- *   floating_isles    7 decks,  4 anchors
- *   clockwork_spire  10 decks,  5 anchors
- *   ancient_ruins    16 decks,  3 anchors
- *   moon_bay         14 decks,  2 anchors
- *   solar_flare      15 decks,  4 anchors
- *   void_station      2 decks,  4 anchors
- *   earth_core       16 decks,  4 anchors
- *   frost_peak       12 decks,  4 anchors
- *   highway          12 decks,  4 anchors
+ *   flat_dojo         0 decks, 0 anchors
+ *   lava_pit          0 decks, 0 anchors
+ *   ocean_boat        0 decks, 0 anchors
+ *   glass_bridge      0 decks, 0 anchors
+ *   ricochet_cage     0 decks, 0 anchors
+ *   box_warehouse     0 decks, 0 anchors
+ *   sky_shrine        0 decks, 0 anchors
+ *   boss_citadel      0 decks, 0 anchors
+ *   enclosed_sky      0 decks, 0 anchors
+ *   floating_isles    0 decks, 0 anchors
+ *   clockwork_spire   0 decks, 0 anchors
+ *   ancient_ruins     0 decks, 0 anchors
+ *   moon_bay          0 decks, 0 anchors
+ *   solar_flare       0 decks, 0 anchors
+ *   void_station      0 decks, 0 anchors
+ *   earth_core        0 decks, 0 anchors
+ *   frost_peak        0 decks, 0 anchors
+ *   highway           0 decks, 0 anchors
  */
 import type { ArenaId } from '../types';
 
 /** Authored `"x,y,w,h"` -> corrected centre Y. Absent key means "unchanged". */
 export const PLATFORM_Y_CORRECTIONS: Record<ArenaId, Record<string, number>> = {
   flat_dojo: {
-    '-80,616,440,44': 359,
-    '2680,616,440,44': 416,
-    '380,504,360,28': 244,
-    '2220,504,360,28': 366,
-    '130,622,420,42': 517,
-    '2470,622,420,42': 574,
-    '1300,432,460,28': 414,
-    '1300,304,340,24': 273,
-    '500,180,300,24': 103,
-    '700,100,240,20': -34,
-    '1900,100,240,20': 43,
-    '700,880,220,20': 845,
-    '1900,880,220,20': 845,
-    '200,720,200,20': 663,
-    '260,400,180,18': 371,
-    '2420,400,180,18': 228,
   },
   lava_pit: {
-    '810,684,760,54': 649,
-    '1790,684,760,54': 649,
-    '1300,556,520,28': 493,
-    '300,120,280,24': 63,
-    '2300,120,280,24': 63,
-    '400,820,260,24': 803,
-    '2200,820,260,24': 803,
-    '700,900,200,18': 806,
-    '1900,900,200,18': 806,
   },
   ocean_boat: {
-    '410,668,400,48': 609,
-    '2190,668,400,48': 609,
-    '410,512,290,24': 458,
-    '2190,512,290,24': 458,
-    '350,380,200,24': 319,
-    '2250,380,200,24': 319,
-    '60,660,160,20': 587,
-    '2540,660,160,20': 587,
   },
   glass_bridge: {
-    '1300,440,480,26': 417,
-    '1300,308,360,24': 277,
-    '1300,180,260,20': 140,
-    '580,440,320,24': 418,
-    '2020,440,320,24': 418,
-    '1300,830,300,20': 825,
-    '100,480,140,18': 466,
-    '2500,480,140,18': 466,
   },
   ricochet_cage: {
-    '820,636,320,26': 562,
-    '1780,636,320,26': 562,
-    '420,508,300,26': 484,
-    '2180,508,300,26': 484,
-    '640,400,220,20': 346,
-    '1960,400,220,20': 346,
-    '240,400,160,18': 347,
-    '2360,400,160,18': 347,
   },
   box_warehouse: {
-    '690,700,620,48': 666,
-    '1910,700,620,48': 666,
-    '1300,604,680,48': 503,
-    '900,476,360,26': 351,
-    '1700,476,360,26': 351,
-    '1300,220,300,24': 209,
-    '500,860,220,20': 815,
-    '2100,860,220,20': 815,
-    '1300,900,260,18': 816,
-    '100,680,160,20': 627,
-    '2500,680,160,20': 627,
   },
   sky_shrine: {
-    '360,596,440,44': 514,
-    '2240,596,440,44': 514,
-    '1300,160,260,20': 110,
-    '1300,840,260,18': 816,
-    '100,520,160,20': 367,
-    '2500,520,160,20': 367,
-    '1300,404,420,26': 387,
-    '1300,280,320,24': 247,
   },
   boss_citadel: {
-    '20,620,480,46': 554,
-    '2580,620,480,46': 554,
-    '340,488,340,26': 268,
-    '2260,488,340,26': 403,
-    '1300,312,380,24': 307,
-    '300,200,240,20': 130,
-    '1300,860,260,18': 826,
-    '100,560,160,20': 406,
-    '2700,560,160,20': 406,
   },
   enclosed_sky: {
-    '650,560,420,30': 508,
-    '1950,560,420,30': 508,
-    '450,720,320,26': 651,
-    '2150,720,320,26': 651,
   },
   floating_isles: {
-    '400,560,340,36': 476,
-    '2200,560,340,36': 476,
-    '600,400,280,30': 308,
-    '2000,400,280,30': 308,
-    '500,80,200,20': -17,
-    '2100,80,200,20': -17,
-    '200,300,240,22': 264,
   },
   clockwork_spire: {
-    '500,760,300,28': 679,
-    '2100,760,300,28': 679,
-    '300,600,240,24': 538,
-    '2300,600,240,24': 538,
-    '400,180,260,24': 123,
-    '2200,180,260,24': 123,
-    '700,900,220,20': 860,
-    '1900,900,220,20': 860,
-    '100,600,160,20': 587,
-    '2600,600,160,20': 587,
   },
   ancient_ruins: {
-    '300,620,360,38': 518,
-    '200,460,280,32': 200,
-    '2400,460,280,32': 224,
-    '1300,220,280,24': 199,
-    '150,80,240,24': -80,
-    '2550,80,240,24': -56,
-    '350,160,200,20': 59,
-    '2250,160,200,20': 83,
-    '1300,100,260,18': 63,
-    '100,300,220,22': 58,
-    '2500,300,220,22': 82,
-    '250,520,200,20': 260,
-    '2450,520,200,20': 365,
-    '700,920,220,20': 880,
-    '1900,920,220,20': 880,
-    '100,500,160,20': 374,
   },
   moon_bay: {
-    '150,500,240,28': 315,
-    '2450,500,240,28': 361,
-    '1300,240,260,22': 221,
-    '100,80,220,22': 40,
-    '2300,160,180,20': 87,
-    '1300,100,220,18': 86,
-    '80,300,200,20': 176,
-    '2420,300,200,20': 222,
-    '200,550,180,18': 453,
-    '2320,550,180,18': 499,
-    '700,980,200,18': 961,
-    '1900,980,200,18': 961,
-    '100,600,160,20': 587,
-    '2600,600,160,20': 587,
   },
   solar_flare: {
-    '200,460,260,24': 290,
-    '2400,460,260,24': 326,
-    '1300,220,240,22': 201,
-    '150,80,220,22': 53,
-    '2450,80,220,22': 53,
-    '350,160,180,20': 153,
-    '1300,100,220,18': 66,
-    '80,300,200,20': 153,
-    '2420,300,200,20': 189,
-    '200,520,180,18': 426,
-    '2320,520,180,18': 462,
-    '400,850,280,24': 808,
-    '2200,850,280,24': 808,
-    '700,930,200,18': 811,
-    '1900,930,200,18': 811,
   },
   void_station: {
-    '2100,380,220,20': 367,
-    '200,500,160,16': 429,
   },
   earth_core: {
-    '150,480,260,26': 291,
-    '2450,480,260,26': 345,
-    '1300,240,280,22': 221,
-    '100,80,200,20': 20,
-    '2500,80,200,20': 74,
-    '300,160,160,18': 154,
-    '2300,160,160,18': 75,
-    '1300,100,220,16': 87,
-    '80,300,180,18': 154,
-    '2440,300,180,18': 208,
-    '180,520,160,16': 427,
-    '2360,520,160,16': 481,
-    '400,860,260,24': 838,
-    '2200,860,260,24': 838,
-    '700,940,180,18': 841,
-    '1900,940,180,18': 841,
   },
   frost_peak: {
-    '200,500,280,26': 331,
-    '2400,500,280,26': 366,
-    '1300,240,300,22': 221,
-    '100,80,200,20': 60,
-    '2300,160,160,18': 96,
-    '1300,100,220,16': 87,
-    '80,300,180,18': 194,
-    '2440,300,180,18': 229,
-    '180,520,160,16': 467,
-    '2360,520,160,16': 502,
-    '700,960,180,18': 911,
-    '1900,960,180,18': 911,
   },
   highway: {
-    '1300,480,400,28': 457,
-    '200,420,260,24': 289,
-    '2400,420,260,24': 289,
-    '150,100,200,20': 19,
-    '2450,100,200,20': 19,
-    '350,180,160,18': 153,
-    '80,300,180,18': 153,
-    '2420,300,180,18': 153,
-    '200,520,160,16': 424,
-    '2320,520,160,16': 424,
-    '700,940,180,18': 911,
-    '1900,940,180,18': 911,
   },
 };
 
-/** Authored `"x,y"` -> corrected `[x, y]`. Absent key means "unchanged". */
+/** Authored `"x,y"` -> corrected anchor. Absent key means "unchanged". */
 export const ANCHOR_CORRECTIONS: Record<ArenaId, Record<string, [number, number]>> = {
   flat_dojo: {
-    '2100,180': [2100, 134],
-    '700,840': [700, 801],
   },
   lava_pit: {
-
   },
   ocean_boat: {
-
   },
   glass_bridge: {
-    '1300,830': [1300, 781],
-    '1300,140': [1300, 120],
   },
   ricochet_cage: {
-    '420,200': [420, 290],
-    '2140,200': [2140, 290],
-    '1300,160': [1300, 290],
   },
   box_warehouse: {
-    '350,300': [350, 256],
-    '2250,300': [2250, 256],
   },
   sky_shrine: {
-    '360,524': [360, 458],
-    '2240,524': [2240, 458],
-    '300,220': [300, 176],
-    '2300,220': [2300, 176],
   },
   boss_citadel: {
-    '20,548': [20, 497],
-    '2580,548': [2580, 497],
-    '2740,200': [2740, 156],
-    '20,566': [20, 497],
-    '2580,566': [2580, 497],
   },
   enclosed_sky: {
-    '400,200': [400, 216],
-    '2200,200': [2200, 216],
-    '400,160': [400, 216],
-    '2200,160': [2200, 216],
   },
   floating_isles: {
-    '300,120': [300, 74],
-    '2300,120': [2300, 74],
-    '400,480': [400, 424],
-    '2200,480': [2200, 424],
   },
   clockwork_spire: {
-    '400,180': [400, 200],
-    '2200,180': [2200, 200],
-    '400,140': [400, 200],
-    '2200,140': [2200, 200],
-    '700,860': [700, 816],
   },
   ancient_ruins: {
-    '150,80': [150, 100],
-    '2550,80': [2550, 100],
-    '700,880': [700, 836],
   },
   moon_bay: {
-    '2500,80': [2500, 35],
-    '100,40': [100, 0],
   },
   solar_flare: {
-    '150,80': [150, 200],
-    '2450,80': [2450, 200],
-    '150,40': [150, 200],
-    '2450,40': [2450, 200],
   },
   void_station: {
-    '200,100': [200, 200],
-    '2200,100': [2200, 200],
-    '200,60': [200, 200],
-    '2200,60': [2200, 200],
   },
   earth_core: {
-    '100,80': [100, 200],
-    '2500,80': [2500, 200],
-    '100,40': [100, 200],
-    '2500,40': [2500, 200],
   },
   frost_peak: {
-    '100,80': [100, 100],
-    '2500,80': [2500, 100],
-    '100,40': [100, 100],
-    '2500,40': [2500, 100],
   },
   highway: {
-    '150,100': [150, 200],
-    '2450,100': [2450, 200],
-    '150,60': [150, 200],
-    '2450,60': [2450, 200],
   },
 };
 
-/** Number of deck corrections baked in (used by the audit suite's coverage assertion). */
-export const PLATFORM_CORRECTION_COUNT = 185;
-
-/** Number of anchor corrections baked in. */
-export const ANCHOR_CORRECTION_COUNT = 56;
+export const PLATFORM_CORRECTION_COUNT = 0;
+export const ANCHOR_CORRECTION_COUNT = 0;

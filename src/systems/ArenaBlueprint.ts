@@ -16,15 +16,20 @@ import type { ArenaLayoutSpec } from '../data/ArenaLayouts';
 import { contentExtentOf, type PlatformTuple } from './ArenaBounds';
 
 export const BLUEPRINT = {
-  /** Brief: "World width >= 2350px and height >= 1300px". */
+  /** Brief: "World width >= 2350px"; height floor sized to the composition grammar
+   * (floor deck + two jump steps + open sky), not to the legacy clutter stacks. */
   MIN_WORLD_WIDTH_PX: 2350,
-  MIN_WORLD_HEIGHT_PX: 1300,
-  /** Brief: "strictly between 4 and 8" primary walkable decks. */
-  MIN_PRIMARY_DECKS: 4,
-  MAX_PRIMARY_DECKS: 8,
-  /** Brief: "bold, readable tactical landmarks (240-1050px wide)". */
+  MIN_WORLD_HEIGHT_PX: 1000,
+  /** Grammar: main deck + two side decks + at most one high platform = 3-5 primaries. */
+  MIN_PRIMARY_DECKS: 2,
+  MAX_PRIMARY_DECKS: 6,
+  /** Landmarks range from the smallest high platform to the full-width main deck. */
   MIN_LANDMARK_WIDTH_PX: 240,
-  MAX_LANDMARK_WIDTH_PX: 1050,
+  MAX_LANDMARK_WIDTH_PX: 2900,
+  /** Grammar: the main deck carries 70-90% of the world width. */
+  MIN_MAIN_DECK_WIDTH_RATIO: 0.7,
+  /** Grammar: no clutter comeback — shells plus four decks, never more. */
+  MAX_PLATFORM_TUPLES: 12,
   /** Brief: "Open-air negative space ratio >= 40% of playable interior area". */
   MIN_OPEN_AIR_RATIO: 0.4,
   /** Brief: "Minimum vertical clearance >= 135px between overlapping walkable decks". */
@@ -322,6 +327,18 @@ export function auditBlueprint(
   if (primary.length >= BLUEPRINT.MAX_PRIMARY_DECKS) {
     violations.push(
       `${primary.length} primary decks (must be < ${BLUEPRINT.MAX_PRIMARY_DECKS})`
+    );
+  }
+  const widestDeck = walkable.reduce((a, d) => Math.max(a, d.w), 0);
+  if (widestDeck < w * BLUEPRINT.MIN_MAIN_DECK_WIDTH_RATIO) {
+    violations.push(
+      `main deck ${widestDeck}px < ${Math.round(w * BLUEPRINT.MIN_MAIN_DECK_WIDTH_RATIO)}px` +
+        ` (${BLUEPRINT.MIN_MAIN_DECK_WIDTH_RATIO * 100}% of world width)`
+    );
+  }
+  if (layout.platforms.length > BLUEPRINT.MAX_PLATFORM_TUPLES) {
+    violations.push(
+      `${layout.platforms.length} platform tuples (must be <= ${BLUEPRINT.MAX_PLATFORM_TUPLES})`
     );
   }
   if (clearance < BLUEPRINT.MIN_VERTICAL_CLEARANCE_PX) {

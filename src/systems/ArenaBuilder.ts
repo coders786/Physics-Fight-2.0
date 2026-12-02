@@ -1441,8 +1441,6 @@ export class ArenaBuilder {
         hazardY = 985;
         hazardType = 'abyss';
 
-        const mainW = isGrand4P ? 2160 : 1880;
-        addPlatform(1300, 684, mainW, 56, 0x3b1e2e, 0xffd32a);
 
         // Grand Flanking Colonnade Cloister Wings & Upper Meditation Terraces!
         if (isGrand4P) {
@@ -1568,10 +1566,8 @@ export class ArenaBuilder {
 
         // Side magma fissures — narrow combat ledges along the walls!
 
-        const outerX = isGrand4P ? -40 : 120;
-        const outerR = isGrand4P ? 2640 : 2480;
-        addPlatform(outerX, 608, 420, 44, 0x2f1829, 0xff7f50);
-        addPlatform(outerR, 608, 420, 44, 0x2f1829, 0xff7f50);
+        const outerX = bounds.minX + 160;
+        const outerR = bounds.maxX - 160 - 740;
         addDeco('deco_brazier', outerX, 554, 0.94, 3.2);
         addDeco('deco_brazier', outerR, 554, 0.94, 3.2);
 
@@ -1666,10 +1662,6 @@ export class ArenaBuilder {
         }
 
         // Grand Outer Imperial Sea-Wall Ramparts & Upper Watchtower Decks in ALL modes!
-        const seaWingL = isGrand4P ? -90 : 10;
-        const seaWingR = isGrand4P ? 2690 : 2590;
-        addPlatform(seaWingL, 580, 380, 44, 0x1a3f5e, 0x74f2ff);
-        addPlatform(seaWingR, 580, 380, 44, 0x1a3f5e, 0x74f2ff);
 
         // Upper watchtower crow's nests & signal platforms
 
@@ -1909,7 +1901,6 @@ export class ArenaBuilder {
         hazardType = 'abyss';
 
         // Register lower conservatory span first so upper bridge columns seat cleanly onto y = 704!
-        addPlatform(1300, 704, isGrand4P ? 1760 : 1480, 38, 0x1d2342, 0x00f5d4);
 
 
         addGlassPanel(1150, 560, 165, 24);
@@ -1918,10 +1909,8 @@ export class ArenaBuilder {
 
         // Upper spire pinnacles — high-altitude sky combat!
 
-        const skyBalcL = isGrand4P ? -40 : 80;
-        const skyBalcR = isGrand4P ? 2640 : 2520;
-        addPlatform(skyBalcL, 612, 420, 42, 0x222952, 0x70e1f5);
-        addPlatform(skyBalcR, 612, 420, 42, 0x222952, 0x70e1f5);
+        const skyBalcL = bounds.minX + 160;
+        const skyBalcR = bounds.maxX - 160 - 750;
 
         // Lower glass atrium floors — under-bridge galleries!
 
@@ -2003,7 +1992,7 @@ export class ArenaBuilder {
         hazardY = null;
         hazardType = 'none';
         enclosed = true;
-        const vaultHalfW = isGrand4P ? 1340 : 1120;
+        const vaultHalfW = 1240;
         const topY = 110;
         const botY = 770;
         bounds = {
@@ -2013,48 +2002,7 @@ export class ArenaBuilder {
           maxY: botY + 30,
         };
 
-        addPlatform(1300, botY, vaultHalfW * 2, 52, 0x222642, 0xffbe0b, 0.08);
-        addPlatform(1300, topY, vaultHalfW * 2, 44, 0x222642, 0xffbe0b, 0.08);
-        addPlatform(
-          1300 - vaultHalfW + 24,
-          (topY + botY) * 0.5,
-          48,
-          botY - topY,
-          0x222642,
-          0xff4757,
-          0.12
-        );
-        addPlatform(
-          1300 + vaultHalfW - 24,
-          (topY + botY) * 0.5,
-          48,
-          botY - topY,
-          0x222642,
-          0xff4757,
-          0.12
-        );
-
         // 45-degree geometric bank-shot bevels in the upper vault corners!
-        addPlatform(
-          1300 - vaultHalfW + 96,
-          topY + 72,
-          205,
-          24,
-          0x2f365f,
-          0x00f5d4,
-          0.12,
-          -Math.PI / 4
-        );
-        addPlatform(
-          1300 + vaultHalfW - 96,
-          topY + 72,
-          205,
-          24,
-          0x2f365f,
-          0x00f5d4,
-          0.12,
-          Math.PI / 4
-        );
 
         // Multi-tier interior vault galleries (180px wide vertical jump chimneys!)
 
@@ -2143,10 +2091,8 @@ export class ArenaBuilder {
         // Register lower vat-decks first so central bridge stanchions seat onto y = 700 where overlapping!
 
 
-        const dockL = isGrand4P ? -40 : 80;
-        const dockR = isGrand4P ? 2640 : 2520;
-        addPlatform(dockL, 612, 420, 44, 0x1b3f34, 0x2ed573);
-        addPlatform(dockR, 612, 420, 44, 0x1b3f34, 0x2ed573);
+        const dockL = bounds.minX + 160;
+        const dockR = bounds.maxX - 160 - 750;
 
         // Upper vat catwalks — high-altitude alchemical combat!
 
@@ -2232,13 +2178,7 @@ export class ArenaBuilder {
         hazardY = 955;
         hazardType = 'abyss';
 
-        const shrineMainW = isGrand4P ? 1360 : 1240;
-        addPlatform(1300, 656, shrineMainW, 50, 0x3b2e5a, 0xff6b81);
 
-        const outerIsleL = isGrand4P ? -120 : -20;
-        const outerIsleR = isGrand4P ? 2720 : 2620;
-        addPlatform(outerIsleL, 504, 340, 38, 0x32254f, 0x74f2ff);
-        addPlatform(outerIsleR, 504, 340, 38, 0x32254f, 0x74f2ff);
 
         // Upper shrine pinnacles — astral high-ground combat!
 
@@ -4313,14 +4253,10 @@ export class ArenaBuilder {
     const floorY = hazardY !== null ? Math.max(hazardY - 70, bounds.minY + 120) : bounds.maxY - 90;
 
     // Side wall ledges — narrow platforms along sealed edges!
-    addPlatform(bounds.minX + 110, midY - 70, 200, 22, 0x2a3344, meta.accent);
-    addPlatform(bounds.maxX - 110, midY + 70, 200, 22, 0x2a3344, meta.accent);
 
     // Ceiling shelf — high-altitude combat niche!
-    addPlatform(cx, bounds.minY + 90, 280, 22, 0x333a4a, 0x74f2ff);
 
     // Under-deck gallery — combat just above hazard floor!
-    addPlatform(cx, floorY, 260, 22, 0x2a3344, 0x00f5d4);
 
     // Wall-hugging moving platforms — vertical transit along sealed sides!
     const wallMoveY1 = Math.max(bounds.minY + 120, midY - 120);

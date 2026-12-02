@@ -430,16 +430,22 @@ export function planStagePhysics(opts: PlanStagePhysicsOpts): PlacementPlan {
   }
 
   if (opts.fx.chainAnvils) {
+    // A ball swinging in empty sky above the highest deck can never hit anybody:
+    // the primary path must hang it inside the platform band, exactly like the
+    // open-air fallback does, or the stage gets no primary anvil and falls back.
+    const bandExt = contentExtent(decks);
+    const bandTop = bandExt ? bandExt.topY - 60 : Number.NEGATIVE_INFINITY;
     for (const sf of hostDecks) {
       if (plan.pendulums.length >= MAX_PENDULUMS) break;
       if (sf.w < 240) continue;
       const anchorX = sf.x + (plan.pendulums.length % 2 === 0 ? -1 : 1) * sf.w * 0.18;
       for (const rope of PENDULUM_ROPE_LENGTHS) {
         const anchorY = sf.topY - rope - PENDULUM_ANCHOR_CLEARANCE_PX;
-        // The anchor must be inside the arena, and the whole swept disc must be
-        // clear — a ball resting inside a platform makes the constraint fight the
-        // collider every single step.
+        // The anchor must be inside the arena, the ball inside the fight band, and
+        // the whole swept disc clear — a ball resting inside a platform makes the
+        // constraint fight the collider every single step.
         if (anchorY < opts.bounds.minY + 60) continue;
+        if (anchorY + rope < bandTop) continue;
         if (
           !regionIsClear(
             decks,

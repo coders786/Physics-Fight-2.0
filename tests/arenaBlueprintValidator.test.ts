@@ -86,49 +86,25 @@ function report(id: keyof typeof ARENA_LAYOUTS) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Stages over the 5-7 primary-deck budget ("strictly between 4 and 8").
- *
- * 15 of 18. The three that already pass are the ones the brief specifies as
- * blueprints -- `void_station` at 6 primary decks and `ocean_boat` at 7 -- plus
- * `lava_pit`, which the geometry/dressing split moved into budget: the hand-written
- * table had listed its central breakable bridge (1300,556,520,28) as non-destructible
- * while the builder code always built it destructible, inflating its walkable-deck
- * count to 8. The transpiled table is faithful to the code, so the bridge no longer
- * counts and lava_pit sits at 7.
+ * Stages over the primary-deck budget. EMPTY since the spacious grammar rebuild:
+ * every arena is now main deck + two side decks + at most one high platform, which
+ * the flipped budget (strictly between 2 and 6) measures as 3-5 primaries. The
+ * worklist test below fails if an entry ever has to come back, so clutter cannot
+ * return silently.
  */
-const WORKLIST_DECK_COUNT: string[] = ARENA_LAYOUT_LIST.filter(
-  (l) => l.id !== 'void_station' && l.id !== 'ocean_boat' && l.id !== 'lava_pit'
-).map((l) => l.id);
+const WORKLIST_DECK_COUNT: string[] = [];
 
-/** Open stages below the 1300px world-height floor. */
-const WORKLIST_HEIGHT: string[] = [
-  'ocean_boat', // 1110 — single ship deck, no vertical structure yet
-  'box_warehouse', // 1250
-  'sky_shrine', // 1280
-  'clockwork_spire', // 1200
-  'solar_flare', // 1200
-  'earth_core', // 1200
-  'highway', // 1200
-];
+/** Open stages below the world-height floor. EMPTY since the grammar rebuild gave
+ * every open arena a floor deck, two jump steps and open sky (1170-1300px). */
+const WORKLIST_HEIGHT: string[] = [];
 
-/** Stages below the 135px vertical-clearance floor. */
-const WORKLIST_CLEARANCE: string[] = [
-  'void_station', // 31
-  'enclosed_sky', // 61
-  'ancient_ruins', // 66
-  'highway', // 108
-  'boss_citadel', // 111
-  'earth_core', // 131
-  'frost_peak', // 131
-  'flat_dojo', // 132
-  'glass_bridge', // 133
-  'moon_bay', // 133
-  'ricochet_cage', // 133
-  'solar_flare', // 133
-];
+/** Stages below the 135px vertical-clearance floor. EMPTY: the grammar's 200px
+ * deck-to-deck step leaves 148px of clear air between every pair of decks. */
+const WORKLIST_CLEARANCE: string[] = [];
 
-/** Stages below the 40% open-air floor — both are sealed vaults packed with shelves. */
-const WORKLIST_OPEN_AIR: string[] = ['enclosed_sky', 'void_station'];
+/** Stages below the 40% open-air floor. EMPTY: four decks in a big sky sample as
+ * roughly 80% open air; the sealed vaults included, since their shells are walls. */
+const WORKLIST_OPEN_AIR: string[] = [];
 
 function violationsOf(id: string): string[] {
   const l = ARENA_LAYOUTS[id as keyof typeof ARENA_LAYOUTS];
@@ -172,13 +148,13 @@ describe('Blueprint validator — pure helpers', () => {
     expect(d[0]!.w).toBe(400);
   });
 
-  it('primaryDecks keeps only landmark-scale decks (240-1050px)', () => {
+  it('primaryDecks keeps only landmark-scale decks (240-2900px)', () => {
     const l: ArenaLayoutSpec = {
       ...base,
       platforms: [
         [600, 600, 200, 40, 0, false], // perch, under 240
         [1300, 600, 400, 40, 0, false], // landmark
-        [1300, 900, 2600, 60, 0, false], // floor shell, over 1050
+        [1300, 900, 3200, 60, 0, false], // floor shell, over 2900
       ],
     };
     expect(walkableDecks(l).length).toBe(3);
@@ -300,7 +276,9 @@ describe('Blueprint validator — pure helpers', () => {
     expect(ARENA_LAYOUTS.void_station.enclosed).toBe(true);
     expect(rep.violations.some((v) => /width/.test(v))).toBe(false);
     expect(rep.violations.some((v) => /height/.test(v))).toBe(false);
-    expect(rep.violations.some((v) => /vertical clearance/.test(v))).toBe(true);
+    // The grammar rebuild restacked the vault to the same 200px step the open
+    // arenas use, so even a sealed chamber now meets clearance unaided.
+    expect(rep.violations.some((v) => /vertical clearance/.test(v))).toBe(false);
   });
 });
 
@@ -398,21 +376,21 @@ describe('Blueprint validator — fleet gate (all 18)', () => {
     const astralVault = report('enclosed_sky');
     const earthCore = report('earth_core');
 
-    expect(voidStation.primaryDeckCount).toBe(6);
-    expect(astralVault.primaryDeckCount).toBe(12);
-    expect(earthCore.primaryDeckCount).toBe(9);
+    // After the spacious grammar rebuild these three ARE the blueprint: main deck
+    // plus two side decks, with earth_core's breakable high ledge excluded from
+    // the walkable count.
+    expect(voidStation.primaryDeckCount).toBe(4);
+    expect(astralVault.primaryDeckCount).toBe(4);
+    expect(earthCore.primaryDeckCount).toBe(3);
 
-    // void_station is already inside the 5-7 budget; the other two are the work.
-    expect(
-      voidStation.violations.some((v) => /primary decks/.test(v)),
-      'void_station should already meet the deck budget'
-    ).toBe(false);
-    for (const r of [astralVault, earthCore]) {
-      expect(r.violations.some((v) => /primary decks/.test(v)), `${r.id} deck budget`).toBe(true);
+    for (const r of [voidStation, astralVault, earthCore]) {
+      expect(r.violations, `${r.id} should be violation-free`).toEqual([]);
     }
     // And the two vaults are the open-air failures.
-    expect(voidStation.openAir!.ratio).toBeLessThan(BLUEPRINT.MIN_OPEN_AIR_RATIO);
-    expect(astralVault.openAir!.ratio).toBeLessThan(BLUEPRINT.MIN_OPEN_AIR_RATIO);
+    // The grammar rebuild emptied the vault shelves, so even the sealed chambers
+    // clear the 40% open-air floor instead of being the roster's worst offenders.
+    expect(voidStation.openAir!.ratio).toBeGreaterThanOrEqual(BLUEPRINT.MIN_OPEN_AIR_RATIO);
+    expect(astralVault.openAir!.ratio).toBeGreaterThanOrEqual(BLUEPRINT.MIN_OPEN_AIR_RATIO);
     expect(earthCore.openAir!.ratio).toBeGreaterThan(BLUEPRINT.MIN_OPEN_AIR_RATIO);
   });
 

@@ -201,7 +201,10 @@ export const ENCLOSED_BOTTOM_MARGIN_PX = 90;
 
 /** Round to 10px so derived bounds read like authored ones. */
 function round10(v: number): number {
-  return Math.round(v / 10) * 10;
+  // `Object.is(-0, 0)` is false, and a derived bound of -0 would never toEqual an
+  // authored 0, so the sign of zero is normalised away.
+  const r = Math.round(v / 10) * 10;
+  return r === 0 ? 0 : r;
 }
 
 /**

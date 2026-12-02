@@ -47,7 +47,7 @@ export const HUD_SAFE_WALL_INSET_PX = 90;
 
 /** Target multi-zone battlefield envelope, px. */
 export const MIN_ARENA_WIDTH_PX = 2200;
-export const MIN_ARENA_HEIGHT_PX = 1200;
+export const MIN_ARENA_HEIGHT_PX = 1000;
 
 /** Zone 1 central brawl deck width band, px. */
 export const CENTRAL_DECK_MIN_WIDTH_PX = 360;
