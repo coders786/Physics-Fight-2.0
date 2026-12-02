@@ -9703,9 +9703,8 @@ export function getHatCardHeroTexture(
     try {
       bakeHatCardHero(ctx, scene, hatKey);
     } catch {
-      const src = hatKey
-        ? (scene.textures.get(hatKey).getSourceImage() as HTMLCanvasElement | null)
-        : null;
+      const fallbackTex = hatKey ? scene.textures.get(hatKey) : null;
+      const src = (fallbackTex ? fallbackTex.getSourceImage() : null) as HTMLCanvasElement | null;
       drawGlassBust(ctx, HERO_ART_RECT.x + HERO_ART_RECT.w / 2, HERO_ART_RECT.y + HERO_ART_RECT.h * 0.62);
       if (src && src.width) {
         const sc = 1.6;
@@ -9742,7 +9741,8 @@ export function bakeHatCardHero(
     drawGlassBust(ctx, fr.crownX, fr.crownY);
     if (!hatKey) return; // `none`: the bust alone is the honest picture.
 
-    const src = scene.textures.get(hatKey).getSourceImage() as HTMLCanvasElement;
+    const hatTex = scene.textures.get(hatKey);
+    const src = (hatTex ? hatTex.getSourceImage() : null) as HTMLCanvasElement | null;
     if (!src || !src.width) return;
 
     // The hat goes into a scratch canvas at card resolution so the legibility passes

@@ -79,6 +79,20 @@ function makeCtx(canvas: { width: number; height: number }) {
       return makeGradient();
     },
     drawImage(...a: unknown[]) {
+      // Chrome rejects any first argument that is not a CanvasImageSource. Without
+      // this check the stub silently swallowed `drawImage(undefined)` — which is
+      // exactly what threw in the real browser and emptied the hat grid.
+      const src = a[0] as { width?: unknown; height?: unknown } | null;
+      if (
+        !src ||
+        typeof src !== 'object' ||
+        typeof src.width !== 'number' ||
+        typeof src.height !== 'number'
+      ) {
+        throw new TypeError(
+          `drawImage source is not a CanvasImageSource (got ${String(src)})`
+        );
+      }
       for (const v of a.slice(1)) {
         if (typeof v === 'number' && !Number.isFinite(v)) {
           throw new TypeError(`drawImage got non-finite coordinate ${v}`);

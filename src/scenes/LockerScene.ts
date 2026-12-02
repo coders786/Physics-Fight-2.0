@@ -91,11 +91,21 @@ type ColorChannel = 'primary' | 'accent';
  * hat would turn a renderer bug into a mysteriously absent shop item, so dev builds list
  * the offenders at the bottom of the grid and the console always gets the stack.
  */
-const hatCardFailures: { id: string; message: string }[] = [];
+const hatCardFailures: { id: string; message: string; stack: string }[] = [];
 
 function recordHatCardFailure(id: string, err: unknown): void {
   const message = err instanceof Error ? err.message : String(err);
-  hatCardFailures.unshift({ id, message });
+  // The first frames name the throwing baker -- without a browser automation hook
+  // this stack is the only trace that can reach a screenshot, so keep the lines
+  // that carry file and function names and drop the runtime noise.
+  const raw = err instanceof Error && err.stack ? err.stack : '';
+  const stack = raw
+    .split('\n')
+    .filter((l) => l.includes('.ts') || l.includes('.js'))
+    .slice(0, 3)
+    .map((l) => l.trim())
+    .join(' | ');
+  hatCardFailures.unshift({ id, message, stack });
   if (hatCardFailures.length > 8) hatCardFailures.pop();
   console.error(`[locker] hat card failed to build: ${id}`, err);
 }
@@ -1732,12 +1742,16 @@ export class LockerScene extends Phaser.Scene {
       const lines = hatCardFailures
         .filter((f) => (seen.has(f.id) ? false : (seen.add(f.id), true)))
         .slice(0, 4)
-        .map((f) => `CARD BUILD FAILED: ${f.id} - ${f.message}`);
-      const errTxt = this.add.text(562, 700, lines.join('\\n'), {
+        .flatMap((f) => [
+          `CARD BUILD FAILED: ${f.id} - ${f.message}`,
+          ...(f.stack ? [`  at ${f.stack}`] : []),
+        ]);
+      const errTxt = this.add.text(562, 640, lines.join('\n'), {
         fontFamily: '"Courier New", monospace',
         fontSize: '10px',
         color: '#ff6b81',
         resolution: 2,
+        wordWrap: { width: 620 },
       });
       this.gridContainer.add(errTxt);
     }
