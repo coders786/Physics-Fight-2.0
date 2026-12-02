@@ -187,6 +187,39 @@ function flushAtlasStateToGPU(scene: Phaser.Scene, st: GameAtlasState): void {
   }
 }
 
+/**
+ * Standalone CanvasTexture pack: one real canvas per key, never an atlas frame.
+ *
+ * The HD bakes (hats, cards, weapons, icons) MUST stay standalone: the hero-card
+ * baker reads a baked hat's pixels back through `readTextureAlphaGrid` and blits
+ * its source canvas directly, both of which are only correct when the source image
+ * IS the hat's own canvas. In the shared WebGL atlas the source image is the whole
+ * 2048px page (so the ink measurement read the wrong rectangle) and after the flush
+ * the per-key texture is GL-only, whose source is not a CanvasImageSource at all --
+ * which is what made every real hat card throw in `drawImage` in the browser while
+ * Node, which never activates the atlas, stayed green.
+ */
+function packStandaloneCanvasTexture(
+  scene: Phaser.Scene,
+  key: string,
+  pw: number,
+  ph: number,
+  renderToScratch: (ctx: CanvasRenderingContext2D) => void
+): void {
+  const tex = scene.textures.createCanvas(key, pw, ph);
+  if (!tex) return;
+  const ctx = tex.getContext();
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.clearRect(0, 0, pw, ph);
+  renderToScratch(ctx);
+  ctx.restore();
+  tex.refresh();
+  tex.setFilter(Phaser.Textures.FilterMode.LINEAR);
+}
+
 function packCanvasTexture(
   scene: Phaser.Scene,
   key: string,
@@ -195,18 +228,7 @@ function packCanvasTexture(
   renderToScratch: (ctx: CanvasRenderingContext2D) => void
 ): void {
   if (!isWebGLActive(scene) || pw > 1024 || ph > 1024) {
-    const tex = scene.textures.createCanvas(key, pw, ph);
-    if (!tex) return;
-    const ctx = tex.getContext();
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, pw, ph);
-    renderToScratch(ctx);
-    ctx.restore();
-    tex.refresh();
-    tex.setFilter(Phaser.Textures.FilterMode.LINEAR);
+    packStandaloneCanvasTexture(scene, key, pw, ph, renderToScratch);
     return;
   }
 
@@ -244,7 +266,7 @@ function makeHDCanvas(
   if (scene.textures.exists(key)) return;
   const pw = Math.max(2, Math.round(logicalW * SS));
   const ph = Math.max(2, Math.round(logicalH * SS));
-  packCanvasTexture(scene, key, pw, ph, (ctx) => {
+  packStandaloneCanvasTexture(scene, key, pw, ph, (ctx) => {
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
