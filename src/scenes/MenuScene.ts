@@ -87,10 +87,10 @@ export class MenuScene extends Phaser.Scene {
     if (this.textures.exists(key)) return key;
 
     return packProceduralCanvas(this, key, 640, 360, (ctx, W, H) => {
-      const grad = ctx.createRadialGradient(W * 0.5, H * 0.34, 16, W * 0.5, H * 0.5, 420);
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.42, 16, W * 0.5, H * 0.5, 460);
       grad.addColorStop(0, '#322670');
-      grad.addColorStop(0.5, '#161b3a');
-      grad.addColorStop(1, '#080a16');
+      grad.addColorStop(0.5, '#1a2044');
+      grad.addColorStop(1, '#0d1226');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, W, H);
 
@@ -118,6 +118,22 @@ export class MenuScene extends Phaser.Scene {
         const sz = i % 6 === 0 ? 2 : 1.5;
         ctx.fillRect(sx, sy, sz, sz);
       }
+
+      // Ground plane. The old radial faded to near-black by the bottom third, so
+      // everything under the horizon parallax band read as an unpainted void with
+      // a hard seam where that band's alpha cliff met the darkness. A haze ramp
+      // into a silhouetted floor with a rim light makes the bottom a stage in
+      // darkness instead — and the horizon band's bottom edge now lands inside
+      // the haze, which hides the seam.
+      const haze = ctx.createLinearGradient(0, H * 0.58, 0, H * 0.9);
+      haze.addColorStop(0, 'rgba(22, 27, 58, 0)');
+      haze.addColorStop(1, 'rgba(24, 30, 64, 0.5)');
+      ctx.fillStyle = haze;
+      ctx.fillRect(0, H * 0.58, W, H * 0.32);
+      ctx.fillStyle = '#0a0e20';
+      ctx.fillRect(0, H * 0.9, W, H * 0.1);
+      ctx.fillStyle = 'rgba(90, 112, 190, 0.4)';
+      ctx.fillRect(0, H * 0.9, W, 1.5);
     });
   }
 
@@ -134,6 +150,9 @@ export class MenuScene extends Phaser.Scene {
       .image(0, 0, this.getMenuBgTexture())
       .setOrigin(0, 0)
       .setDepth(-20);
+    // Insurance for odd viewports: any pixel the full-bleed bg misses blends
+    // into the floor silhouette colour instead of raw black.
+    this.cameras.main.setBackgroundColor('#0a0e20');
 
     if (
       this.scene.get('UIScene')?.scene?.settings?.status ===
@@ -153,7 +172,10 @@ export class MenuScene extends Phaser.Scene {
     this.aiMenuGlowImgs = [];
     for (let i = 0; i < 2; i++) {
       this.aiMenuMidImgs.push(
-        this.add.image(380 + i * 520, 515, horizonKey).setDepth(-18).setAlpha(0.32)
+        this.add
+          .image(380 + i * 520, 540, horizonKey)
+          .setDepth(-18)
+          .setAlpha(0.4)
       );
     }
     this.aiMenuGlowImgs.push(
@@ -173,12 +195,24 @@ export class MenuScene extends Phaser.Scene {
       'weapon_portal',
     ];
     for (let i = 0; i < 8; i++) {
+      // Perimeter lanes only: side rails or the floor band. The old uniform
+      // spread put weapons adrift in the middle of the frame, where they read
+      // as stray sprites instead of ambient set dressing.
+      const vw = this.scale.width || 1280;
+      const vh = this.scale.height || 720;
+      const lane = i % 4;
+      const fx =
+        lane === 0
+          ? Phaser.Math.Between(50, 210)
+          : lane === 1
+            ? Phaser.Math.Between(Math.max(240, vw - 210), Math.max(260, vw - 50))
+            : Phaser.Math.Between(240, Math.max(480, vw - 240));
+      const fy =
+        lane < 2
+          ? Phaser.Math.Between(90, Math.max(300, vh - 260))
+          : Phaser.Math.Between(Math.max(430, vh - 120), Math.max(450, vh - 40));
       const spr = this.add
-        .image(
-          Phaser.Math.Between(60, Math.max(800, this.scale.width - 60)),
-          Phaser.Math.Between(60, Math.max(600, this.scale.height - 60)),
-          floatKeys[i % floatKeys.length]
-        )
+        .image(fx, fy, floatKeys[i % floatKeys.length])
         .setAlpha(0.14)
         .setScale(0.88 * HD_SCALE)
         .setDepth(-10);
