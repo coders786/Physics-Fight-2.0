@@ -1,126 +1,86 @@
 import Phaser from 'phaser';
-import { BattleScene } from './scenes/BattleScene';
 import { BootScene } from './scenes/BootScene';
-import { LockerScene } from './scenes/LockerScene';
 import { MenuScene } from './scenes/MenuScene';
-import { UIScene } from './scenes/UIScene';
+import { GameScene } from './scenes/GameScene';
+import { DeviceDetector } from './systems/DeviceDetector';
+import { PerformanceManager } from './systems/PerformanceManager';
 
-// Aspect-matched 1080p Full-HD WebGL backbuffer: razor-sharp anti-aliased vector rendering
-// across 1080p/1440p/Retina screens while keeping fill-rate lean (~2.0M px) for 90–144+ FPS!
-const rawW = window.innerWidth || 1920;
-const rawH = window.innerHeight || 1080;
-const clampedAspect = Math.max(1.25, Math.min(2.22, rawW / Math.max(1, rawH)));
-const BASE_HEIGHT = 1080;
-const BASE_WIDTH = Math.round(BASE_HEIGHT * clampedAspect);
+/**
+ * Phaser 4 2D Starter — entry point.
+ * - Smart device detection drives scale + quality
+ * - FIT scale mode works on phone, tablet, desktop, TV
+ * - Matter physics for 2D
+ * - No Next.js, no generic web dev — pure game engine
+ */
+
+const info = DeviceDetector.detect();
 
 const config: Phaser.Types.Core.GameConfig = {
-  type: Phaser.AUTO,
-  parent: 'game-root',
-  width: BASE_WIDTH,
-  height: BASE_HEIGHT,
-  backgroundColor: '#090b18',
-  fps: {
-    min: 30,
-    target: 90,
-    forceSetTimeOut: true,
-    smoothStep: false,
-  },
-  render: {
-    powerPreference: 'high-performance',
-    antialias: true,
-    antialiasGL: true,
-    desynchronized: false,
-    preserveDrawingBuffer: false,
-    roundPixels: false,
-    batchSize: 4096,
-  },
+  type: info.supportsWebGL ? Phaser.AUTO : Phaser.CANVAS,
+  parent: 'game-container',
+  backgroundColor: '#0b0f1a',
+  // Logical game size — ScaleManager FIT will letterbox to any screen
+  width: 960,
+  height: 540,
   scale: {
     mode: Phaser.Scale.FIT,
     autoCenter: Phaser.Scale.CENTER_BOTH,
-    fullscreenTarget: 'game-root',
+    width: 960,
+    height: 540,
   },
   physics: {
     default: 'matter',
     matter: {
-      gravity: { x: 0, y: 1.12 },
+      gravity: { x: 0, y: 1 },
+      debug: false,
       enableSleeping: false,
     },
   },
-  scene: [BootScene, MenuScene, LockerScene, BattleScene, UIScene],
+  // Adaptive quality from the device tier (fps target/limit, antialias, roundPixels)
+  ...PerformanceManager.configFor(info),
+  input: {
+    // Multi-touch: joystick + buttons at once
+    // (MobileControls adds extra pointers, this is the base)
+    activePointers: 3,
+    // Gamepad support (Xbox / PlayStation / Backbone / 8BitDo ...)
+    gamepad: true,
+  },
+  scene: [BootScene, MenuScene, GameScene],
 };
-
-const prevGame = (window as unknown as { __pf2Game?: Phaser.Game }).__pf2Game;
-if (prevGame) {
-  try {
-    prevGame.destroy(true);
-  } catch {
-    // ignore stale instance cleanup errors
-  }
-}
 
 const game = new Phaser.Game(config);
 
-// Drift-compensated 90 FPS browser loop scheduler: eliminates OS setTimeout wake drift (+1–2ms)
-// and unlocks true 90+ FPS on 60Hz/90Hz/120Hz displays while throttling cleanly when hidden.
-if (typeof document !== 'undefined' && !/jsdom/i.test(navigator.userAgent || '')) {
-  const TARGET_INTERVAL_MS = 1000 / 95;
-  let nextFrameTarget = performance.now() + TARGET_INTERVAL_MS;
-  const rafObj = game.loop?.raf as unknown as {
-    isRunning: boolean;
-    timeOutID: number | null;
-    callback: (now: number) => void;
-    stepTimeout?: () => void;
-  } | undefined;
+// Runtime tweaks + device summary in the console
+PerformanceManager.apply(game);
 
-  if (rafObj) {
-    const precisionStep = (): void => {
-      const now = performance.now();
-      if (rafObj.isRunning) {
-        if (document.hidden) {
-          nextFrameTarget = now + 100;
-          rafObj.timeOutID = window.setTimeout(precisionStep, 100);
-        } else {
-          nextFrameTarget += TARGET_INTERVAL_MS;
-          if (nextFrameTarget < now - TARGET_INTERVAL_MS * 2) {
-            nextFrameTarget = now + TARGET_INTERVAL_MS;
-          }
-          const delay = Math.max(1, Math.floor(nextFrameTarget - now));
-          rafObj.timeOutID = window.setTimeout(precisionStep, delay);
-        }
-      }
-      rafObj.callback(now);
+// Expose for debugging in console
+(window as unknown as { __game?: Phaser.Game; __device?: unknown }).__game = game;
+(window as unknown as { __device?: unknown }).__device = info;
+
+// Prevent context menu on long-press (mobile)
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// Prevent double-tap zoom / scroll bounce
+document.addEventListener(
+  'touchmove',
+  (e) => {
+    if (e.cancelable) e.preventDefault();
+  },
+  { passive: false },
+);
+
+// Wake lock on Android Chrome — keep screen on during play
+const wakeLock = async () => {
+  try {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (t: string) => Promise<unknown> };
     };
-    rafObj.stepTimeout = precisionStep;
-    if (rafObj.isRunning && rafObj.timeOutID !== null) {
-      window.clearTimeout(rafObj.timeOutID);
-      nextFrameTarget = performance.now() + TARGET_INTERVAL_MS;
-      rafObj.timeOutID = window.setTimeout(precisionStep, 8);
-    }
+    await nav.wakeLock?.request('screen');
+  } catch {
+    /* ignore */
   }
-}
-
-// Debounced resize handler so browser/iframe layout transitions NEVER thrash WebGL backbuffers!
-let resizeTimer: number | null = null;
-window.addEventListener('resize', () => {
-  if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-  resizeTimer = window.setTimeout(() => {
-    resizeTimer = null;
-    const nw = window.innerWidth || 1280;
-    const nh = window.innerHeight || 720;
-    const nextAspect = Math.max(1.25, Math.min(2.22, nw / Math.max(1, nh)));
-    const nextW = Math.round(BASE_HEIGHT * nextAspect);
-    if (Math.abs(nextW - game.scale.width) >= 12) {
-      game.scale.setGameSize(nextW, BASE_HEIGHT);
-    }
-  }, 120);
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void wakeLock();
 });
-
-(window as unknown as { __pf2Game?: Phaser.Game }).__pf2Game = game;
-
-const hot = (import.meta as unknown as { hot?: { dispose: (cb: () => void) => void } }).hot;
-if (hot) {
-  hot.dispose(() => {
-    if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-    game.destroy(true);
-  });
-}
+void wakeLock();
